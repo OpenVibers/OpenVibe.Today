@@ -185,7 +185,7 @@ function homeReminder(upcoming, now) {
         : mins <= 0 ? 'is on your calendar'
             : mins <= 60 ? `starts in ${mins} min`
                 : mins < 24 * 60 ? `starts in ${Math.round(mins / 60)} h` : 'reminds you before it starts';
-    return `<div class="td-demo td-demo-remind"><div class="td-demo-card">${tile(e.starts_at, e.tz)}<span><b>${esc(e.title)}</b><small>${e.channel ? `@${esc(e.channel)} · ` : ''}${esc(timeText(p))} ${esc(p.timeZoneName)}</small></span><a class="td-demo-btn" href="/e/${esc(e.id)}">Remind me</a></div>
+    return `<div class="td-demo td-demo-remind"><div class="td-demo-card">${tile(e.starts_at, e.tz)}<span><b>${esc(e.title)}</b><small>${e.channel ? `@${esc(e.channel)} · ` : ''}<time datetime="${esc(e.starts_at)}" data-local="time">${esc(timeText(p))} ${esc(p.timeZoneName)}</time></small></span><a class="td-demo-btn" href="/e/${esc(e.id)}">Remind me</a></div>
 <div class="td-demo-toast">${kit.icon('calendar')}<span><b>${esc(e.title)} ${esc(note)}</b><small>${esc(dayLabel(e.starts_at, e.tz, now))} · openvibe.today</small></span></div></div>`;
 }
 

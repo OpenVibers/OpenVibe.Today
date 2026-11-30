@@ -13,6 +13,8 @@ const page = views.home({ upcoming: [event, next], now: NOW });
 assert.ok(page.includes('Real Seattle meetup'), 'the first real event is in the reminder');
 assert.ok(page.includes('@realstreamer'), 'its own channel is named');
 assert.ok(page.includes('2:00 PM UTC'), 'its own time is shown');
+// The reminder's time is a local time like the calendar's (11-29: "@alex · 12:32 AM UTC" stayed UTC for every reader).
+assert.ok(page.includes('<small>@realstreamer · <time datetime="2026-11-07T14:00:00Z" data-local="time">2:00 PM UTC</time></small>'), 'the page turns it into the reader\'s own time');
 assert.ok(page.includes('href="/e/ev1"'), 'the reminder links the event');
 assert.ok(page.includes('A real workshop'), 'the next event is on the calendar');
 assert.ok(!/Night owls|goosely|Robot build|Speedrun Sunday|carol/.test(page), 'no written-in event, channel or person');
