@@ -7,7 +7,10 @@ html, body { margin: 0; background: var(--bg-primary, #0a0f1c); color: var(--tex
 .skip:focus { left: 12px; top: 12px; z-index: 99; padding: 8px 12px; border-radius: 10px; background: var(--bg-card, #0f1729); color: inherit; }
 .td-wrap { max-width: 1180px; margin: 0 auto; padding: 0 16px; }
 .td-page-pad { padding-top: clamp(20px, 4vw, 40px); }
-.td-narrow { max-width: 720px; }
+/* A narrow page keeps the site's rail and left edge, its content a readable width (UI notes #24 #26, 12-08: the schedule
+   form was a centred 720 px strip whose edge matched neither the navbar nor the footer). */
+.td-narrow { max-width: 1180px; }
+.td-narrow > * { max-width: 720px; }
 .td a:not([class]) { color: var(--room-strong); }
 .td h2 { margin: 0 0 10px; font-size: 1.05rem; font-weight: 800; letter-spacing: -.01em; }
 :where(.td) .ovk-i { fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
@@ -359,4 +362,11 @@ html.ov-motion .td-demo-toast { animation: td-toast 4.5s ease-in-out infinite; }
     .td-agents { grid-template-columns: 1fr; }
     .td-agent-planned time { min-width: 0; }
     .td-agent-link, .td-agent-planned a { min-height: 44px; }
+}
+
+/* The schedule form on a wide screen: two columns of related pairs (what it is and its title, when and the zone, the
+   description and who sees it), the notice and the buttons across both (UI note #26). */
+@media (min-width: 960px) {
+    .td-narrow > .td-schedule-form { max-width: 980px; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); column-gap: 28px; align-items: start; }
+    .td-schedule-form > :is(.td-note, .td-acts) { grid-column: 1 / -1; }
 }
