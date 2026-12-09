@@ -457,7 +457,7 @@ function schedule({ values = {}, problem = null } = {}) {
     return `<div class="td-wrap td-page-pad td-narrow">
 <header class="td-page-h"><p class="td-kicker">Schedule</p><h1>Put it on the calendar</h1>
 <p class="td-lede">It shows here, on your channel and in calendars that subscribe. Your followers hear about it in their bell.</p></header>
-<form id="td-schedule-form" class="td-card td-form" method="post" action="/schedule">
+<form id="td-schedule-form" class="td-card td-form td-schedule-form" method="post" action="/schedule">
 ${problem ? `<p class="td-note is-bad" role="alert">${esc(problem)}</p>` : ''}
 <fieldset class="td-opts"><legend>What is it?</legend>${radio('kind', 'stream', 'A stream', 'On your Live channel')}${radio('kind', 'event', 'An event', 'Anything else with a time')}</fieldset>
 <label class="td-field"><span>Title</span><input name="title" type="text" maxlength="120" required value="${esc(v.title || '')}" placeholder="Robot build, part 2"></label>
