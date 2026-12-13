@@ -175,7 +175,9 @@ const hour24 = (p) => (Number(p.hour) % 12) + (p.dayPeriod === 'PM' ? 12 : 0);
  * that event. With nothing upcoming it says so and links the real schedule form — never a written-in stream.
  */
 function homeReminder(upcoming, now) {
-    const e = upcoming[0];
+    // Only what has not started yet: a reminder for an ended (or live) event led to a page with nothing to remind of
+    // (UI note #650, Codex at 1280 px, 12-12: Remind me on an ended stream).
+    const e = upcoming.find((x) => x && !['ended', 'cancelled', 'live'].includes(x.status) && Date.parse(x.starts_at) > now);
     if (!e) {
         return `<div class="td-demo td-demo-remind"><div class="td-demo-card">${kit.icon('bell')}<span><b>No event to remind you of yet</b><small>Put one on the calendar and the reminder reaches you in the bell.</small></span><a class="td-demo-btn" href="/schedule">Schedule a stream</a></div></div>`;
     }
