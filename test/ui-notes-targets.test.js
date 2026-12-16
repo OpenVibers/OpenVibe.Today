@@ -1,0 +1,13 @@
+'use strict';
+const assert = require('assert');
+const fs = require('fs');
+const path = require('path');
+const css = fs.readFileSync(path.join(__dirname, '..', 'public', 'css', 'today.css'), 'utf8');
+const views = fs.readFileSync(path.join(__dirname, '..', 'server', 'views', 'index.js'), 'utf8');
+const pages = fs.readFileSync(path.join(__dirname, '..', 'server', 'http', 'pages.js'), 'utf8');
+assert.match(css, /@media \(pointer: coarse\) \{[\s\S]*\.td-demo-remind \.td-demo-card \{ flex-wrap: wrap; \}[\s\S]*\.td-demo-remind \.td-demo-btn \{[^}]*min-height: 44px/);
+assert.match(views, /function home\(\{[^}]*signedIn = false/);
+assert.ok(views.includes("label: signedIn ? 'Schedule a stream' : 'Sign in to schedule a stream'"), 'the guest schedule label explains sign-in');
+assert.ok(views.includes("label: signedIn ? 'Your brief' : 'Sign in to view your brief'"), 'the guest brief label explains sign-in');
+assert.ok(pages.includes('signedIn: !!viewer'), 'the home view knows whether the visitor is signed in');
+console.log('ui-notes-targets: Today reminder action and guest labels are fixed');
