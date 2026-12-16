@@ -16,7 +16,7 @@ const { html, raw, render } = require('./html');
 
 const NETWORK_URL = 'https://openvibe.network';
 const SITE_NAME = 'OpenVibe.Today';
-const TAGLINE = 'The network\'s time bus and calendar authority.';
+const TAGLINE = 'The network\'s shared calendar for events and streams.';
 const PUBLIC_DIR = path.join(__dirname, '..', '..', 'public');
 const NAV = [
     { label: 'Home', href: '/' },
