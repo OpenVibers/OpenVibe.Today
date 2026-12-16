@@ -370,3 +370,8 @@ html.ov-motion .td-demo-toast { animation: td-toast 4.5s ease-in-out infinite; }
     .td-narrow > .td-schedule-form { max-width: 980px; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); column-gap: 28px; align-items: start; }
     .td-schedule-form > :is(.td-note, .td-acts) { grid-column: 1 / -1; }
 }
+
+@media (pointer: coarse) {
+  .td-demo-remind .td-demo-card { flex-wrap: wrap; }
+  .td-demo-remind .td-demo-btn { display: inline-flex; align-items: center; justify-content: center; flex-basis: 100%; min-height: 44px; }
+}

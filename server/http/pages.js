@@ -86,7 +86,7 @@ function createPublicPageViews(ctx) {
         return {
             index: true, cache: PUBLIC_CACHE, agent: true,
             title: null,
-            body: raw(views.home({ upcoming: rows, holidays, now, agents: liveAgents, schedules: plannedAgents, digest })),
+            body: raw(views.home({ upcoming: rows, holidays, now, agents: liveAgents, schedules: plannedAgents, digest, signedIn: !!viewer })),
             description: 'Streams, events and reminders across OpenVibe on one calendar: schedule a stream, get reminded, and subscribe in your own calendar app.',
             // Every row on the page is a dated, public event the reader can open: that is exactly one Event node.
             jsonLd: oneGraph([...homeJsonLd(config), ...rows.map((e) => eventJsonLd(e, config)), seo.jsonLd.organization()]),

@@ -223,7 +223,7 @@ function homeSchedule(schedules, now) {
     return `<div class="td-demo td-demo-sched"><div class="td-demo-card is-form"><span class="td-demo-k">Schedule</span><b>Nothing scheduled yet</b><small>Put your next stream on the calendar; followers see it in their bell.</small><a class="td-demo-btn" href="/schedule">Schedule a stream</a></div></div>`;
 }
 
-function home({ upcoming: listed = [], holidays = [], agents = null, schedules = null, digest = null, now = Date.now() } = {}) {
+function home({ upcoming: listed = [], holidays = [], agents = null, schedules = null, digest = null, now = Date.now(), signedIn = false } = {}) {
     // Live now and still to come only (12-16, UI note #1491: Coming up listed two streams marked Ended and counted them):
     // a finished or cancelled stream is history, on its channel's page.
     const upcoming = listed.filter((e) => e && !['done', 'ended', 'cancelled'].includes(e.status));
@@ -238,7 +238,7 @@ function home({ upcoming: listed = [], holidays = [], agents = null, schedules =
             action: { href: '/developers#feeds', label: 'Calendar feeds' } },
         { title: 'Schedule once, your followers know', text: 'A scheduled stream shows on your channel and in your followers’ calendars; a cancellation disappears everywhere.',
             html: homeSchedule(schedules, now),
-            action: { href: '/schedule', label: 'Schedule a stream' } },
+            action: { href: '/schedule', label: signedIn ? 'Schedule a stream' : 'Sign in to schedule a stream' } },
     ];
     // The hero (and its live numbers) come from the shared room kit; the schedule and the scenes follow in Today's own
     // order: the one thing to see today first, then what a reminder, a calendar and a schedule do for you.
@@ -247,8 +247,8 @@ function home({ upcoming: listed = [], holidays = [], agents = null, schedules =
         hero: {
             title: ROOM.line,
             lede: 'One calendar for every stream and event.',
-            start: { href: '/schedule', label: 'Schedule a stream' },
-            chips: [{ label: 'Your agenda', href: '/me' }, { label: 'Your brief', href: '/brief' }],
+            start: { href: '/schedule', label: signedIn ? 'Schedule a stream' : 'Sign in to schedule a stream' },
+            chips: [{ label: 'Your agenda', href: '/me' }, { label: signedIn ? 'Your brief' : 'Sign in to view your brief', href: '/brief' }],
             motif: ring(upcoming, now),
         },
         proof: [
