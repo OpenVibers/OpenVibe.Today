@@ -12,4 +12,10 @@ assert.doesNotMatch(one, /\d+ coming up/, 'nothing still to come, so no count');
 const two = text(views.home({ upcoming: [ev('a', 'live', -1), ev('b', 'scheduled', 3), ev('c', 'scheduled', 5)], now }));
 assert.match(two, /1 live now/);
 assert.match(two, /2 coming up/);
+// A finished stream is neither (12-16, UI note #1491: two Ended streams were listed and counted as coming up).
+const ended = views.home({ upcoming: [ev('a', 'live', -1), ev('d1', 'done', -3), ev('d2', 'done', -2)], now });
+const endedText = text(ended);
+assert.match(endedText, /1 live now/);
+assert.doesNotMatch(endedText, /\d+ coming up/, 'ended streams are not coming up');
+assert.doesNotMatch(String(ended), /td-pill is-done/, 'and are not listed');
 console.log('coming-up-count: live and still to come are counted apart');

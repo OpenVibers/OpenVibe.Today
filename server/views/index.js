@@ -223,7 +223,10 @@ function homeSchedule(schedules, now) {
     return `<div class="td-demo td-demo-sched"><div class="td-demo-card is-form"><span class="td-demo-k">Schedule</span><b>Nothing scheduled yet</b><small>Put your next stream on the calendar; followers see it in their bell.</small><a class="td-demo-btn" href="/schedule">Schedule a stream</a></div></div>`;
 }
 
-function home({ upcoming = [], holidays = [], agents = null, schedules = null, digest = null, now = Date.now() } = {}) {
+function home({ upcoming: listed = [], holidays = [], agents = null, schedules = null, digest = null, now = Date.now() } = {}) {
+    // Live now and still to come only (12-16, UI note #1491: Coming up listed two streams marked Ended and counted them):
+    // a finished or cancelled stream is history, on its channel's page.
+    const upcoming = listed.filter((e) => e && !['done', 'ended', 'cancelled'].includes(e.status));
     const channels = new Set(upcoming.map((e) => e.channel).filter(Boolean));
     const live = upcoming.filter((e) => e.status === 'live');
     const scenes = [
