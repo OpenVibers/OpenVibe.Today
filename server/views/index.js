@@ -250,7 +250,8 @@ function home({ upcoming = [], holidays = [], agents = null, schedules = null, d
         },
         proof: [
             { value: live.length, label: 'live now' },
-            { value: upcoming.length, label: 'coming up' },
+            // Only what has not started (12-16, UI note #1274: one live entry read "1 live now, 1 coming up").
+            { value: upcoming.length - live.length, label: 'coming up' },
             { value: channels.size, label: channels.size === 1 ? 'channel' : 'channels' },
         ].filter((p) => p.value),
     });
