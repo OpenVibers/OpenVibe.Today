@@ -11,7 +11,7 @@ const cache = require('openvibe-shared/cache-policy');
 const { asyncRouter } = require('./router');
 
 const SITE_NAME = 'OpenVibe.Today';
-const DESCRIPTION = 'OpenVibe.Today is the network\'s time bus and calendar authority: one schedule for streams and events, reminders before they start, a private ICS feed, and a daily brief.';
+const DESCRIPTION = 'OpenVibe.Today keeps the network\'s shared calendar: one schedule for streams and events, reminders before they start, a private ICS feed, and a daily brief.';
 const DISALLOW = ['/auth/', '/api/', '/me', '/brief', '/schedule', '/internal'];
 
 function dayOf(ts) {
