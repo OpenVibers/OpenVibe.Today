@@ -56,6 +56,17 @@ const { boot, check, done } = require('./helpers/boot');
         }));
     });
 
+    await check('stale channel labels and remembered follows cannot reveal follower-only items', async () => {
+        await t.ctx.s.db.exec("INSERT INTO today_channels (username, subject) VALUES ('bob', $1)", [carol.subject]);
+        const secret = await create(bob, 'Different person', { visibility: 'followers' });
+        const current = (await t.get('/api/v1/me/agenda', { as: alice })).json();
+        assert.ok(!current.events.some(e => e.id === secret.id));
+        const fromMs = Date.now(), toMs = fromMs + 86400000;
+        const tokenless = await t.ctx.agenda.windowFor({ subject: alice.subject, fromMs, toMs });
+        assert.ok(!tokenless.some(e => e.id === secret.id || e.id === followedPrivate.id));
+        assert.ok(tokenless.some(e => e.id === followed.id));
+    });
+
     await check('an anonymous caller is 401 and days is validated', async () => {
         assert.strictEqual((await t.get('/api/v1/me/agenda')).status, 401);
         assert.strictEqual((await t.get('/api/v1/me/agenda?days=0', { as: alice })).status, 400);
