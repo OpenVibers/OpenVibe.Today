@@ -111,7 +111,7 @@ function fakeFetch({ live = LIVE, plans = PLANS, quests = QUESTS, failLive = fal
             assert.strictEqual(live.channel, 'goosely');
             assert.strictEqual(live.url, 'https://openvibe.live/@goosely');
             assert.strictEqual(live.source_url, 'https://openvibe.live/@goosely');
-            assert.strictEqual(live.owner_subject, 'chan:goosely', 'no subject is invented from a public API');
+            assert.strictEqual(live.owner_subject, 'sys:live', 'no subject is invented from a public API');
 
             const plan = bySource('fun', 'plan:berlin-picnic');
             assert.ok(plan);
@@ -230,7 +230,13 @@ function fakeFetch({ live = LIVE, plans = PLANS, quests = QUESTS, failLive = fal
             assert.strictEqual(out.sources.live.imported, 1);
             const row = await t.ctx.s.db.maybe('SELECT * FROM today_events WHERE source = $1 AND source_id = $2', ['live', 'stream:42']);
             assert.strictEqual(row.status, 'live');
-            assert.strictEqual(row.owner_subject, alice.subject, 'the importer used the channel map');
+            assert.strictEqual(row.owner_subject, 'sys:live', 'legacy names are not stream ownership proof');
+            const before = await t.get('/api/v1/me/agenda?days=30', { as: bob });
+            assert.ok(!before.json().events.some(e => e.id === row.id));
+            await t.ctx.s.db.exec('UPDATE today_live_streams SET owner_subject = $1, revision = 1 WHERE source_id = $2',
+                [alice.subject, 'stream:42']);
+            await t.ctx.imports.runOnce({ sources: ['live'], fetchImpl: fakeFetch() });
+            assert.strictEqual(await t.ctx.s.db.value('SELECT owner_subject FROM today_events WHERE id = $1', [row.id]), alice.subject);
             const agenda = await t.get('/api/v1/me/agenda?days=30', { as: bob });
             assert.strictEqual(agenda.status, 200, agenda.text);
             const ids = agenda.json().events.map((e) => e.id);

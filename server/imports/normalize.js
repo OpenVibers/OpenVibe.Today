@@ -20,7 +20,6 @@ const LIVE_HOME = 'https://openvibe.live';
 const FUN_HOME = 'https://openvibe.fun';
 const EVENTS_HOME = 'https://openvibe.events';
 
-const USER_SUBJECT = /^usr_[0-9A-HJKMNP-TV-Z]{26}$/;
 
 /**
  * A source time as an instant. Live writes SQLite's ov_now() as `YYYY-MM-DD HH:MM:SS` in UTC with no zone, which
@@ -55,22 +54,16 @@ function zoneOr(value, fallback = 'UTC') {
     return typeof value === 'string' && isZone(value) ? value : fallback;
 }
 
-/** The subject a channel is known by: the Network subject when the bus told us, the channel name otherwise. */
-function ownerOf(subject, username) {
-    if (typeof subject === 'string' && USER_SUBJECT.test(subject)) return subject;
-    return 'chan:' + String(username || 'unknown').slice(0, 64);
-}
-
 /**
  * A stream that is on now. Live's public list says which streams are live; the row becomes an event that is live, so
  * the agenda and the public list can say "on now" without asking Live again.
  */
-function liveStream(stream, { subject = null } = {}) {
+function liveStream(stream) {
     if (!stream || typeof stream !== 'object') return null;
     const id = stream.id == null ? null : String(stream.id);
     const channel = stream.channel && typeof stream.channel === 'object' ? stream.channel : {};
     const username = plain(channel.username || stream.username, 64);
-    if (!id || !username) return null;
+    if (!/^[1-9][0-9]{0,18}$/.test(id) || !username) return null;
     const started = parseSourceTime(stream.started_at || stream.created_at);
     if (!started) return null;
     const title = plain(stream.title, 200) || (username + ' is live');
@@ -87,7 +80,7 @@ function liveStream(stream, { subject = null } = {}) {
         tz: 'UTC',
         url,
         source_url: url,
-        owner_subject: ownerOf(subject, username),
+        owner_subject: 'sys:live',
         channel: username,
         status: 'live',
         visibility: 'public',
@@ -196,6 +189,6 @@ function networkEvent(event) {
 }
 
 module.exports = {
-    liveStream, funPlan, funQuest, networkEvent, ownerOf, parseSourceTime, httpsUrl, zoneOr,
+    liveStream, funPlan, funQuest, networkEvent, parseSourceTime, httpsUrl, zoneOr,
     LIVE_HOME, FUN_HOME, EVENTS_HOME,
 };

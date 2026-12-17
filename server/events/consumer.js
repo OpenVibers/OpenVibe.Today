@@ -4,8 +4,8 @@
  * OpenVibe.Events → Today. POST /internal/events is this service's subscription endpoint (loopback only; nginx
  * answers 404 for /internal).
  *
- *   live.stream.started   the channel's scheduled event whose start is within 2 h of now becomes live
- *   live.stream.ended     a live event of that channel becomes done
+ *   live.stream.started   the owner's nearest scheduled stream within 2 h of its start goes live
+ *   live.stream.ended     only that signed stream and its linked schedule become done
  *   network.account.export_requested / network.account.deleted
  *                         handed to openvibe-sdk/account-data (server/identity/account-data.js), which keeps
  *                         its own idempotency and sends the export part / deletion confirmation to Network
@@ -33,62 +33,74 @@ function createEventsConsumer({ config, s, accountData, accountSend = null, now 
         return db.exec('INSERT INTO today_processed (event_id, processed_at) VALUES ($1, $2::timestamptz) ON CONFLICT (event_id) DO NOTHING', [eventId, atIso]);
     }
 
+    // The v2 signature authenticates delivery, not an arbitrary channel name.
+    // Live emits a stream id plus a user actor and/or channel.subject. Missing
+    // or contradictory evidence must not grant access or move a schedule.
+    function liveIdentity(event) {
+        const p = event.payload || {};
+        if (event.source !== 'live') return null;
+        const id = p.stream_id;
+        if (!(typeof id === 'string' || Number.isSafeInteger(id)) || !/^[1-9][0-9]{0,18}$/.test(String(id))) return null;
+        const revision = event.event_type === 'live.stream.started' ? 1 : 2;
+        if (event.subject && (event.subject.type !== 'stream' || String(event.subject.id) !== String(id)
+            || (event.subject.revision != null && event.subject.revision !== revision))) return null;
+        const supplied = p.channel?.subject;
+        const actor = event.actor?.type === 'user' ? event.actor.id : null;
+        if (supplied && (supplied.type !== 'user' || !supplied.id || (actor && supplied.id !== actor))) return null;
+        const subject = supplied?.id || actor;
+        if (typeof subject !== 'string' || !/^usr_[0-9A-HJKMNP-TV-Z]{26}$/.test(subject)) return null;
+        const start = typeof p.started_at === 'string' ? Date.parse(p.started_at) : NaN;
+        if (revision === 1 && !Number.isFinite(start)) return null;
+        return { sourceId: 'stream:' + id, subject, revision, start };
+    }
+
     async function applyLive(event) {
-        const payload = event.payload && typeof event.payload === 'object' ? event.payload : {};
-        const username = payload.channel && typeof payload.channel.username === 'string' ? payload.channel.username : null;
-        if (!username) return 'ignored:payload';
-        const subjectId = (payload.channel && payload.channel.subject && typeof payload.channel.subject.id === 'string' && payload.channel.subject.id)
-            || (event.actor && typeof event.actor.id === 'string' && event.actor.id) || null;
+        const identity = liveIdentity(event);
         const atIso = new Date(now()).toISOString();
-        return await s.tx(async () => {
-            const inserted = await record(event.event_id, atIso);
-            if (!inserted) return { duplicate: true, outcome: null };
-            // The public Live list names a channel; the bus carries its Network subject. Remember the pair so a
-            // follower's agenda can put an imported "on now" row first (server/agenda.js).
-            if (subjectId && /^usr_[0-9A-HJKMNP-TV-Z]{26}$/.test(subjectId)) {
-                await db.exec(
-                    `INSERT INTO today_channels (username, subject, updated_at) VALUES ($1, $2, $3::timestamptz)
-                     ON CONFLICT (username) DO UPDATE SET subject = EXCLUDED.subject, updated_at = EXCLUDED.updated_at`,
-                    [username, subjectId, atIso],
-                );
-            }
-            if (event.event_type === 'live.stream.started') {
-                const at = new Date(now()).toISOString();
-                // An on-now row imported from the public list already exists: give it the subject the bus knows.
-                if (subjectId) {
-                    await db.exec(
-                        `UPDATE today_events SET owner_subject = $1, seq = seq + 1, updated_at = $2::timestamptz
-                         WHERE source = 'live' AND LOWER(channel) = LOWER($3) AND status = 'live' AND owner_subject <> $1`,
-                        [subjectId, atIso, username],
-                    );
-                }
-                const row = await db.maybe(
-                    `SELECT * FROM today_events
-                     WHERE LOWER(channel) = LOWER($1) AND status = 'scheduled'
-                       AND starts_at BETWEEN $2::timestamptz - interval '2 hours' AND $2::timestamptz + interval '2 hours'
-                     ORDER BY ABS(EXTRACT(EPOCH FROM (starts_at - $2::timestamptz))) ASC, starts_at ASC LIMIT 1`,
-                    [username, at],
-                );
-                if (!row) return { duplicate: false, outcome: 'ignored:no_event' };
-                await db.exec("UPDATE today_events SET status = 'live', seq = seq + 1, updated_at = $1::timestamptz WHERE id = $2", [atIso, row.id]);
-                return { duplicate: false, outcome: 'live', event_id: row.id };
-            }
-            // live.stream.ended: the imported on-now row ends with the stream it names (the public list catches up
-            // on its own too, but the bus is immediate).
-            const streamId = payload.stream_id == null ? null : String(payload.stream_id);
-            if (streamId) {
-                await db.exec(
-                    "UPDATE today_events SET status = 'done', seq = seq + 1, updated_at = $1::timestamptz WHERE source = 'live' AND source_id = $2 AND status = 'live'",
-                    [atIso, 'stream:' + streamId],
-                );
-            }
-            const row = await db.maybe(
-                "SELECT * FROM today_events WHERE LOWER(channel) = LOWER($1) AND status = 'live' ORDER BY starts_at DESC, updated_at DESC LIMIT 1",
-                [username],
+        const ignored = why => ({ duplicate: false, outcome: 'ignored:' + why });
+        return s.tx(async () => {
+            if (!await record(event.event_id, atIso)) return { duplicate: true, outcome: null };
+            if (!identity) return ignored('identity');
+            const { sourceId, subject, revision, start } = identity;
+            await db.exec('INSERT INTO today_live_streams (source_id) VALUES ($1) ON CONFLICT DO NOTHING', [sourceId]);
+            const proof = await db.one('SELECT * FROM today_live_streams WHERE source_id = $1 FOR UPDATE', [sourceId]);
+            if (proof.owner_subject && proof.owner_subject !== subject) return ignored('owner');
+            if (proof.revision >= revision) return ignored('obsolete');
+
+            // Only a public import with the exact stream key follows the bus.
+            // An end arriving first is terminal even if the public list lags.
+            await db.exec(
+                `UPDATE today_events SET owner_subject = $1, seq = seq + 1, updated_at = $2::timestamptz,
+                        status = CASE WHEN $4::boolean AND status = 'live' THEN 'done' ELSE status END
+                 WHERE source = 'live' AND source_id = $3
+                   AND (owner_subject <> $1 OR ($4::boolean AND status = 'live'))`,
+                [subject, atIso, sourceId, revision === 2],
             );
-            if (!row) return { duplicate: false, outcome: 'ignored:no_event' };
-            await db.exec("UPDATE today_events SET status = 'done', seq = seq + 1, updated_at = $1::timestamptz WHERE id = $2", [atIso, row.id]);
-            return { duplicate: false, outcome: 'done', event_id: row.id };
+
+            let scheduledId = proof.scheduled_id;
+            if (revision === 1) {
+                const row = await db.maybe(
+                    `SELECT id FROM today_events
+                     WHERE owner_subject = $1 AND source IS NULL AND kind = 'stream' AND status = 'scheduled'
+                       AND starts_at BETWEEN $2::timestamptz - interval '2 hours' AND $2::timestamptz + interval '2 hours'
+                     ORDER BY ABS(EXTRACT(EPOCH FROM (starts_at - $2::timestamptz))), starts_at, id
+                     LIMIT 1 FOR UPDATE`,
+                    [subject, new Date(start).toISOString()],
+                );
+                scheduledId = row?.id || null;
+            }
+            await db.exec(
+                'UPDATE today_live_streams SET owner_subject = $2, revision = $3, scheduled_id = $4 WHERE source_id = $1',
+                [sourceId, subject, revision, scheduledId],
+            );
+            if (!scheduledId) return ignored('no_event');
+            const next = revision === 1 ? 'live' : 'done';
+            const changed = await db.exec(
+                `UPDATE today_events SET status = $3, seq = seq + 1, updated_at = $4::timestamptz
+                 WHERE id = $1 AND owner_subject = $2 AND source IS NULL AND kind = 'stream' AND status = $5`,
+                [scheduledId, subject, next, atIso, revision === 1 ? 'scheduled' : 'live'],
+            );
+            return changed ? { duplicate: false, outcome: next, event_id: scheduledId } : ignored('no_event');
         });
     }
 

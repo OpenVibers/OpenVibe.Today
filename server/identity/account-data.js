@@ -21,8 +21,10 @@ const TABLES = [
     { table: 'today_feeds', subject: 'subject', value: (usr) => usr, file: 'feeds.json', columns: ['subject', 'created_at'], erase: 'delete' },
     { table: 'today_briefs', subject: 'subject', value: (usr) => usr, file: 'briefs.json', erase: 'delete' },
     { table: 'today_idempotency', subject: 'subject', value: (usr) => usr, file: 'idempotency.json', erase: 'delete' },
-    // The public Live username → Network subject map the import job uses to put a followed channel first. It is a
-    // public channel fact, not a private one, so it is erased with the person and not exported.
+    // Signed stream attribution, quarantined pre-migration evidence and N-1
+    // channel snapshots are erased too. None is a calendar export or a login.
+    { table: 'today_live_streams', subject: 'owner_subject', value: (usr) => usr, file: null, erase: 'delete' },
+    { table: 'today_live_owner_review', subject: 'legacy_subject', value: (usr) => usr, file: null, erase: 'delete' },
     { table: 'today_channels', subject: 'subject', value: (usr) => usr, file: null, erase: 'delete' },
     // The address of a calendar a person imported is theirs alone: it can carry a secret, so it is erased with the
     // account and never exported.

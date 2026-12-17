@@ -108,18 +108,31 @@ function createImports({ config, s, fetchImpl = globalThis.fetch, log = console,
         return body;
     }
 
-    async function channelSubjects() {
-        const rows = await db.many('SELECT username, subject FROM today_channels');
-        return new Map(rows.map((r) => [String(r.username).toLowerCase(), r.subject]));
+    // Lock exactly the signed stream rows represented in this public list.
+    // A concurrent start/end and an import cannot overwrite one another.
+    async function liveProofs(records) {
+        const ids = [...new Set(records.filter(Boolean).map(r => r.source_id))];
+        if (!ids.length) return new Map();
+        await db.exec(`INSERT INTO today_live_streams (source_id)
+            SELECT unnest($1::text[]) AS source_id ORDER BY source_id ON CONFLICT (source_id) DO NOTHING`, [ids]);
+        const rows = await db.many(`SELECT source_id, owner_subject, revision FROM today_live_streams
+            WHERE source_id = ANY($1::text[]) ORDER BY source_id FOR UPDATE`, [ids]);
+        return new Map(rows.map(r => [r.source_id, r]));
     }
 
     /** Write a whole source's records in one transaction; returns the source ids that exist after it. */
     async function applyRecords(source, records, at) {
         const seen = [];
         await s.tx(async () => {
+            const proofs = source === 'live' ? await liveProofs(records) : null;
             for (const raw of records) {
                 const r = cleanRecord(raw, { source, at });
                 if (!r) continue;
+                if (proofs) {
+                    const proof = proofs.get(r.source_id);
+                    if (proof.revision === 2) continue; // stale public snapshot after a signed end
+                    r.owner_subject = proof.owner_subject || 'sys:live';
+                }
                 seen.push(r.source_id);
                 const row = await db.maybe('SELECT * FROM today_events WHERE source = $1 AND source_id = $2', [source, r.source_id]);
                 let event = row;
@@ -173,13 +186,7 @@ function createImports({ config, s, fetchImpl = globalThis.fetch, log = console,
     async function runLive(at, fetch) {
         const body = await getJson(`${config.imports.live.url}/api/streams`, { fetch });
         if (!Array.isArray(body.streams)) throw new Error('Live answered without a streams list');
-        const list = body.streams;
-        const subjects = await channelSubjects();
-        const records = [];
-        for (const stream of list) {
-            const username = plain(stream && stream.channel && stream.channel.username, 64);
-            records.push(liveStream(stream, { subject: subjects.get(username.toLowerCase()) || null }));
-        }
+        const records = body.streams.map(liveStream);
         const seen = await applyRecords('live', records, at);
         return { ok: true, imported: seen.length, retired: await retire('live', seen, at, 'done') };
     }
