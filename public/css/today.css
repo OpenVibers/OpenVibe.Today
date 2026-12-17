@@ -375,3 +375,6 @@ html.ov-motion .td-demo-toast { animation: td-toast 4.5s ease-in-out infinite; }
   .td-demo-remind .td-demo-card { flex-wrap: wrap; }
   .td-demo-remind .td-demo-btn { display: inline-flex; align-items: center; justify-content: center; flex-basis: 100%; min-height: 44px; }
 }
+
+/* Task 70 (12-16): Your agenda and Your brief are keyboard stops, so their chips need a visible ring (#983, #1734). */
+.sc-room-chips a:focus-visible { outline: 2px solid var(--room-accent, var(--accent, #f59e0b)); outline-offset: 2px; }
