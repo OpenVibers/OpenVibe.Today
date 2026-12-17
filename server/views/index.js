@@ -245,7 +245,7 @@ function home({ upcoming: listed = [], holidays = [], agents = null, schedules =
     const hero = sc.room({
         room: 'today',
         hero: {
-            title: ROOM.line,
+            title: 'One shared calendar for every OpenVibe stream and event',
             lede: 'One calendar for every stream and event.',
             start: { href: '/schedule', label: signedIn ? 'Schedule a stream' : 'Sign in to schedule a stream' },
             chips: [{ label: 'Your agenda', href: '/me' }, { label: signedIn ? 'Your brief' : 'Sign in to view your brief', href: '/brief' }],
