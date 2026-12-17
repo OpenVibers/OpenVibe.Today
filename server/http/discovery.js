@@ -4,6 +4,7 @@
  * Crawl artifacts for openvibe.today: robots.txt, sitemap.xml, llms.txt and llms-full.txt. The public pages are for
  * search engines and AI crawlers; sign-in, the API, a person's agenda, brief and schedule form are not.
  */
+const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 const seo = require('openvibe-shared/seo');
@@ -87,6 +88,7 @@ function createDiscoveryRoutes(ctx) {
             // llmstxt.org's "## Optional": what an agent may skip when it needs a shorter context.
             optional: [
                 { title: 'Sitemap', url: abs('/sitemap.xml') },
+                { title: 'Feeds', url: abs('/feed.xml'), note: `RSS and Atom (${abs('/feed.atom')}) for upcoming public events` },
                 { title: 'Full text for language models', url: abs('/llms-full.txt') },
                 { title: 'Release metadata (JSON)', url: abs('/release.json') },
                 { title: 'OpenVibe.Network', url: 'https://openvibe.network', note: 'accounts, follows and notifications' },
@@ -113,6 +115,51 @@ function createDiscoveryRoutes(ctx) {
         const urls = pages.filter((p) => p.sitemap).map((e) => ({ loc: abs(e.path), ...(lastmod ? { lastmod } : {}), changefreq: e.changefreq, priority: e.priority }));
         res.type('application/xml').set('Cache-Control', TEXT).send(seo.sitemapXml(urls));
     });
+
+    // Upcoming public events as RSS and Atom through openvibe-shared/seo.feedXml. Followers-only,
+    // private and cancelled events never appear (the same public query the home and API use).
+    async function feedItems() {
+        const now = ctx.s.now();
+        const rows = await ctx.events.listPublic({
+            from: new Date(now - 2 * 60 * 60_000).toISOString(),
+            to: new Date(now + 60 * 86400_000).toISOString(),
+            limit: 50,
+        });
+        return rows.map((e) => {
+            const url = abs(`/e/${encodeURIComponent(e.id)}`);
+            const when = e.starts_at ? `Starts ${e.starts_at}${e.tz ? ` (${e.tz})` : ''}.` : '';
+            const desc = [e.kind, e.description, when].filter(Boolean).join(' · ').replace(/\s+/g, ' ').trim().slice(0, 500);
+            return {
+                title: String(e.title || 'Event').slice(0, 160),
+                link: url,
+                guid: `urn:openvibe.today:event:${e.id}`,
+                description: desc,
+                ...(e.created_at || e.starts_at ? { published: e.created_at || e.starts_at } : {}),
+                ...(e.updated_at || e.starts_at ? { updated: e.updated_at || e.starts_at } : {}),
+            };
+        });
+    }
+    const feedUpdatedOf = (items) => items.reduce((max, it) => { const d = it.updated || it.published; const t = d ? Date.parse(d) : NaN; return Number.isFinite(t) && (!max || t > Date.parse(max)) ? new Date(t).toISOString() : max; }, null) || '1970-01-01T00:00:00.000Z';
+    const sendFeed = async (req, res, format) => {
+        const items = await feedItems();
+        const xml = seo.feedXml({
+            title: 'OpenVibe.Today: upcoming public events',
+            link: abs('/'),
+            description: 'Public streams and events on the OpenVibe network calendar, with reminders before they start.',
+            language: 'en',
+            selfUrl: abs(format === 'rss' ? '/feed.xml' : '/feed.atom'),
+            publisher: { name: SITE_NAME, url: abs('/') },
+            updated: feedUpdatedOf(items),
+            items,
+        }, { format });
+        const etag = `"${crypto.createHash('sha256').update(xml).digest('hex').slice(0, 32)}"`;
+        res.type(format === 'rss' ? 'application/rss+xml' : 'application/atom+xml').set('Cache-Control', 'public, max-age=300').set('ETag', etag);
+        const inm = req.headers && req.headers['if-none-match'];
+        if (inm && String(inm).split(',').some((t) => t.trim() === etag || t.trim() === `W/${etag}`)) return res.status(304).end();
+        return res.send(xml);
+    };
+    r.get('/feed.xml', async (req, res) => { await sendFeed(req, res, 'rss'); });
+    r.get('/feed.atom', async (req, res) => { await sendFeed(req, res, 'atom'); });
 
     return r;
 }
