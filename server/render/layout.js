@@ -121,7 +121,7 @@ document.addEventListener('DOMContentLoaded', function () {
 function send(res, status, o) {
     const personal = o.viewer && o.viewer.kind === 'user';
     if (!res.get('Cache-Control')) res.set('Cache-Control', personal ? cache.htmlHeaders({ private: true }) : (o.cache || cache.htmlHeaders({ private: true })));
-    res.set('Vary', 'Cookie');
+    res.set('Vary', 'Cookie, Accept');
     // A page with a Markdown twin names it, as the agent layer's own responses do (openvibe-shared/agent-layer).
     if (o.agent) {
         const site = String(o.config.baseUrl).replace(/\/+$/, '');

@@ -2,7 +2,7 @@
 
 /**
  * OpenVibe.Today's server-rendered pages. They work without JavaScript: forms are plain POSTs and every link is a
- * real link. Public pages are served `public, max-age=60` with Vary: Cookie; a page drawn for a signed-in person is
+ * real link. Public pages are served `public, max-age=60` with Vary: Cookie, Accept; a page drawn for a signed-in person is
  * `private, no-store`.
  *
  *   /                 the public schedule

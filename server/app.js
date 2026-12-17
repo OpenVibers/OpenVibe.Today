@@ -210,7 +210,11 @@ async function createApp(opts = {}) {
         app.use((req, res, next) => {
             if (['/.well-known/agent.json', '/.well-known/mcp.json', '/.well-known/mcp'].includes(req.path)) return agentRouter(req, res, next);
             if (String(req.path || '').endsWith('.md') || (req.query && req.query.format === 'markdown')
-                || (req.headers.accept && req.accepts(['html', 'text/markdown']) === 'text/markdown')) return agentRouter(req, res, next);
+                || (req.headers.accept && req.accepts(['html', 'text/markdown']) === 'text/markdown')) {
+                // The agent layer appends Accept to an existing Vary; keep the page routes' Cookie dimension too.
+                if (!res.getHeader('Vary')) res.setHeader('Vary', 'Cookie');
+                return agentRouter(req, res, next);
+            }
             return next();
         });
     }

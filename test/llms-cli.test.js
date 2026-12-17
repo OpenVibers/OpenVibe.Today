@@ -57,6 +57,34 @@ const jq = (selector, body) => JSON.parse(execFileSync('jq', ['-c', selector], {
             assert.strictEqual((await t.get('/')).headers.get('content-type')?.split(';')[0], 'text/html', 'browser still gets HTML');
         });
 
+        await check('Accept-negotiated HTML and Markdown vary on Accept and Cookie; an HTML-first cache round trip stays separate', async () => {
+            // A shared cache that follows the response's Vary header: HTML first, then Markdown at the same URL.
+            const cache = new Map();
+            const throughCache = async (path, accept) => {
+                const hit = cache.get(path);
+                if (hit && hit.accept === accept && hit.cookie === '') return hit.res;
+                const res = await t.get(path, { headers: { accept } });
+                const vary = String(res.headers.get('vary') || '').split(',').map((s) => s.trim().toLowerCase());
+                assert.ok(vary.includes('accept'), `${path} (${accept}): Vary names Accept (${res.headers.get('vary')})`);
+                assert.ok(vary.includes('cookie'), `${path} (${accept}): Vary keeps Cookie (${res.headers.get('vary')})`);
+                cache.set(path, { accept, cookie: '', res });
+                return res;
+            };
+            for (const path of ['/', '/developers', `/e/${created.json().id}`]) {
+                const html = await throughCache(path, 'text/html');
+                assert.strictEqual(html.status, 200, `${path} HTML status`);
+                assert.match(html.headers.get('content-type') || '', /^text\/html/, `${path} HTML type`);
+                assert.strictEqual(html.headers.get('vary'), 'Cookie, Accept', `${path} HTML Vary`);
+                const md = await throughCache(path, 'text/markdown');
+                assert.strictEqual(md.status, 200, `${path} Markdown status`);
+                assert.match(md.headers.get('content-type') || '', /^text\/markdown/, `${path} Markdown type`);
+                assert.strictEqual(md.headers.get('vary'), 'Cookie, Accept', `${path} Markdown Vary`);
+                assert.notStrictEqual(md.text, html.text, `${path}: cached HTML is not returned to a Markdown client`);
+            }
+            const homeMd = (await throughCache('/', 'text/markdown')).text;
+            assert.ok(homeMd.includes('canonical: "https://openvibe.today/"'), 'round-trip Markdown is the home twin');
+        });
+
         await check('llms.txt has one Command line block, agent links and Optional last; llms-full keeps recipes first', async () => {
             const r = await t.get('/llms.txt');
             assert.strictEqual(r.status, 200);

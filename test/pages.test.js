@@ -24,11 +24,11 @@ function jsonLd(html) {
     assert.strictEqual(created.status, 201);
     const event = created.json();
 
-    await check('home: semantic, no-JavaScript navigation, the upcoming event, public cache with Vary: Cookie', async () => {
+    await check('home: semantic, no-JavaScript navigation, the upcoming event, public cache with Vary: Cookie, Accept', async () => {
         const r = await t.get('/');
         assert.strictEqual(r.status, 200);
         assert.strictEqual(r.headers.get('cache-control'), 'public, max-age=60');
-        assert.strictEqual(r.headers.get('vary'), 'Cookie');
+        assert.strictEqual(r.headers.get('vary'), 'Cookie, Accept');
         for (const marker of ['id="td-home"', 'id="td-upcoming"', 'id="main"', '<div id="navbar-mount"><nav', '<footer id="ov-footer"', 'Public stream']) assert.ok(r.text.includes(marker), marker);
         assert.strictEqual(scripts(r.text).length, 1, 'the page carries exactly one JSON-LD script');
         const types = jsonLd(r.text).map((x) => x['@type']);
@@ -51,7 +51,7 @@ function jsonLd(html) {
         const r = await t.get('/', { as: alice });
         assert.strictEqual(r.status, 200);
         assert.strictEqual(r.headers.get('cache-control'), 'private, no-store');
-        assert.strictEqual(r.headers.get('vary'), 'Cookie');
+        assert.strictEqual(r.headers.get('vary'), 'Cookie, Accept');
     });
 
     await check('a channel page lists its public events and links the ICS feed', async () => {
