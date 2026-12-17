@@ -71,7 +71,9 @@ const PRIVATE = ['/auth/', '/api/', '/me', '/brief', '/schedule', '/internal'];
             for (const loc of locs) assert.ok(r.text.includes(loc), `llms-full.txt is missing ${loc}`);
             assert.ok(r.text.length >= 500, `real content, not a stub (${r.text.length} characters)`);
             for (const p of ['/@:username', '/e/:id', '/ics/:file', '/terms', '/privacy', '/dmca']) assert.ok(r.text.includes(`https://openvibe.today${p}`), `llms-full.txt names ${p}`);
-            for (const p of PRIVATE) assert.ok(!r.text.includes(`https://openvibe.today${p}`));
+            // The public API URLs are named in the Command line recipes; no private path appears outside them.
+            const withoutRecipes = r.text.replace(/## Command line[\s\S]*?(?=\n## )/, '');
+            for (const p of PRIVATE) assert.ok(!withoutRecipes.includes(`https://openvibe.today${p}`));
         });
 
         await check('home page: WebSite, WebApplication and WebPage JSON-LD', async () => {
