@@ -528,7 +528,7 @@ function developers() {
     const ep = (m, p, d) => `<div><dt><code>${esc(m)} ${esc(p)}</code></dt><dd>${d}</dd></div>`;
     return `<div class="td-wrap td-page-pad" id="td-developers">
 <header class="td-page-h"><p class="td-kicker">Developers</p><h1>The Today API</h1>
-<p class="td-lede">JSON under <code>/api/v1</code>, calendars under <code>/ics/</code>, and three topics on OpenVibe.Events. A person is the session cookie, or a Network user token as a Bearer.</p></header>
+<p class="td-lede">JSON under <code>/api/v1</code>, calendars under <code>/ics/</code>, and three topics on OpenVibe.Events. Sign in with your OpenVibe.Today session cookie, or send a Network user token as a Bearer.</p></header>
 <section><h2>Read</h2><dl class="td-eps">
 ${ep('GET', '/api/v1/events?channel=&from=&to=&limit=', 'Public events, soonest first (at most 100; cached 60 s).')}
 ${ep('GET', '/api/v1/events/:id', 'One event. A cancelled one answers with <code>status: "cancelled"</code>; a followers-only one is 404 unless it is yours.')}
