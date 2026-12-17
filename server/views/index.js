@@ -444,8 +444,10 @@ ${problems.length ? `<p class="td-note is-bad" role="status">${problems.map((p) 
 function brief({ out, name, tz = 'UTC' } = {}) {
     const ACT = { remind: 'Remind', watch: 'Watch', buy: 'Buy from', approve: 'Approve', open: 'Open' };
     const sections = (out && out.sections) || [];
+    const dayDate = new Date(`${out.day}T12:00:00Z`);
+    const dayHeading = Number.isNaN(dayDate.getTime()) ? out.day : new Intl.DateTimeFormat('en-US', { weekday: 'long', month: 'long', day: 'numeric', year: 'numeric', timeZone: 'UTC' }).format(dayDate);
     return `<div class="td-wrap td-page-pad td-brief" id="td-brief">
-<header class="td-page-h"><p class="td-kicker">Your brief</p><h1 data-typed>${esc(out.day)}</h1>
+<header class="td-page-h"><p class="td-kicker">Your brief</p><h1 data-typed>${esc(dayHeading)}</h1>
 <p class="td-lede">What is left of today for ${esc(name || 'you')}${tz !== 'UTC' ? `, in ${esc(tz.replace(/_/g, ' '))}` : ''}.</p></header>
 ${sections.length ? `<div class="td-brief-grid">${sections.map((sec) => `<section class="td-card td-brief-sec" id="td-brief-${esc(sec.id)}"><h2>${esc(sec.title)}</h2><ul>${sec.items.map((it) => `<li><a href="${esc(it.url)}">${esc(it.text)}</a>${it.action && ACT[it.action] ? `<a class="td-chip" href="${esc(it.url)}">${esc(ACT[it.action])}</a>` : ''}</li>`).join('')}</ul></section>`).join('')}</div>`
         : `<div class="td-empty">${kit.icon('book')}<p>A quiet day so far. Schedule a stream, or set a reminder on something coming up, and it shows here tomorrow morning.</p>${kit.button({ href: '/', label: 'See what is coming up', kind: 'quiet' })}</div>`}
