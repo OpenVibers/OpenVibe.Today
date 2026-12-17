@@ -3,6 +3,20 @@
 const assert = require('assert');
 const { boot, check, done } = require('./helpers/boot');
 
+const assertAtomRfc4287 = (xml, name, url) => {
+    assert.match(xml, /^<\?xml version="1\.0" encoding="UTF-8"\?>\n<feed xmlns="http:\/\/www\.w3\.org\/2005\/Atom"/, 'Atom root');
+    assert.ok(xml.includes(`<author><name>${name}</name><uri>${url}</uri></author>`), 'feed-level author');
+    assert.match(xml, /<updated>\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z<\/updated>/, 'feed updated');
+    const entries = xml.match(/<entry>[\s\S]*?<\/entry>/g) || [];
+    assert.ok(entries.length > 0, 'Atom entries');
+    for (const e of entries) {
+        assert.match(e, /<id>[^<]+<\/id>/, 'entry id');
+        assert.match(e, /<title>[^<]+<\/title>/, 'entry title');
+        assert.match(e, /<link href="https?:\/\/[^"]+"\/>/, 'entry link');
+        assert.match(e, /<updated>\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z<\/updated>/, 'entry updated');
+    }
+};
+
 (async () => {
     const t = await boot();
     const alice = t.network.addUser('alice');
@@ -56,6 +70,13 @@ const { boot, check, done } = require('./helpers/boot');
             assert.ok(llms.text.includes('https://openvibe.today/feed.xml'));
             assert.ok(llms.text.includes('https://openvibe.today/feed.atom'));
             assert.ok(/Feeds/.test(llms.text));
+        });
+        await check('Atom output is valid RFC 4287 with a feed-level author and entry updates', async () => {
+            const r = await t.get('/feed.atom');
+            assert.strictEqual(r.status, 200, r.text);
+            assertAtomRfc4287(r.text, 'OpenVibe.Today', 'https://openvibe.today/');
+            const again = await t.get('/feed.atom');
+            assert.strictEqual(r.text, again.text, 'Atom is stable between calls');
         });
     } finally { await t.close(); }
     done();
