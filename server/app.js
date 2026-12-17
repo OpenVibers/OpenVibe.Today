@@ -198,14 +198,27 @@ async function createApp(opts = {}) {
 
     // ── Pages ───────────────────────────────────────────────
     app.use(rateLimit({ windowMs: 60_000, limit: Number(process.env.TODAY_RATE_LIMIT_PER_MIN) || 300, standardHeaders: true, legacyHeaders: false }));
+    // The agent layer (openvibe-shared/agent-layer): /.well-known/agent.json and mcp.json, and each public page's
+    // Markdown twin. Gated to the manifest, MCP card and twin requests so an ordinary HTML page (including a
+    // signed-in person's /me or /brief) keeps its own page route and cache policy.
+    {
+        const agentRouter = express.Router();
+        require('openvibe-shared/agent-layer').mount(agentRouter, {
+            descriptor: require('./agent-descriptor'),
+            render: require('./agent-pages').createAgentPages(ctx).renderPublicPage,
+        });
+        app.use((req, res, next) => {
+            if (['/.well-known/agent.json', '/.well-known/mcp.json', '/.well-known/mcp'].includes(req.path)) return agentRouter(req, res, next);
+            if (String(req.path || '').endsWith('.md') || (req.query && req.query.format === 'markdown')
+                || (req.headers.accept && req.accepts(['html', 'text/markdown']) === 'text/markdown')) {
+                // The agent layer appends Accept to an existing Vary; keep the page routes' Cookie dimension too.
+                if (!res.getHeader('Vary')) res.setHeader('Vary', 'Cookie');
+                return agentRouter(req, res, next);
+            }
+            return next();
+        });
+    }
     app.use(createPageRoutes(ctx));
-    // The agent layer (openvibe-shared/agent-layer): /.well-known/agent.json, and each public page's Markdown twin.
-    // It mounts after the page routes, because a page drawn for a signed-in person (/e/:id with its reminders, /me,
-    // /brief) keeps its own route, and before the 404, so an unknown twin is still a 404.
-    require('openvibe-shared/agent-layer').mount(app, {
-        descriptor: require('./agent-descriptor'),
-        render: require('./agent-pages').createAgentPages(ctx).renderPublicPage,
-    });
     app.use((req, res) => send(res, 404, {
         viewer: req.viewer, config, path: req.originalUrl, title: 'Not found',
         body: raw(require('./views').notFound()),

@@ -61,6 +61,15 @@ function createDiscoveryRoutes(ctx) {
     const abs = (p) => `${site}${p}`;
     const TEXT = cache.htmlHeaders({ maxAge: 3600 });
     const pages = publicPages();
+    const commandLine = () => `## Command line
+
+Public events, counts and Markdown with curl and jq:
+
+\`\`\`sh
+curl -fsS "${abs('/api/v1/events?limit=5')}" | jq '.events | map({title, starts_at, status})'
+curl -fsS "${abs('/api/v1/events?limit=5')}" | jq '.count'
+curl -fsS -H "Accept: text/markdown" "${abs('/')}" | head -20
+\`\`\``;
 
     r.get('/robots.txt', (_req, res) => {
         res.type('text/plain').set('Cache-Control', TEXT).send(
@@ -70,7 +79,7 @@ function createDiscoveryRoutes(ctx) {
     });
 
     r.get('/llms.txt', (_req, res) => {
-        res.type('text/plain').set('Cache-Control', TEXT).send(seo.llmsTxt({
+        const llms = seo.llmsTxt({
             name: SITE_NAME,
             // Each of this site's own pages is linked at its Markdown twin (AGT-5; openvibe-shared 4.108.0 leaves
             // files, /api/, /ics/ and /.well-known/ paths and other sites' links as they are).
@@ -84,6 +93,12 @@ function createDiscoveryRoutes(ctx) {
                     { title: 'The API', url: abs('/developers') },
                     { title: 'Public events (JSON)', url: abs('/api/v1/events') },
                 ] },
+                { title: 'API and agents', links: [
+                    { title: 'OpenAPI 3.1 document', url: abs('/openapi.json'), note: 'the public Today API' },
+                    { title: 'Agent descriptor', url: abs('/.well-known/agent.json'), note: 'API, OpenAPI, docs and policy' },
+                    { title: 'MCP servers', url: abs('/.well-known/mcp.json'), note: 'the OpenVibe network MCP server' },
+                    { title: 'The OpenVibe network for agents', url: 'https://openvibe.network/agents', note: 'every site and tool, MCP tools and CLI recipes' },
+                ] },
             ],
             // llmstxt.org's "## Optional": what an agent may skip when it needs a shorter context.
             optional: [
@@ -96,7 +111,11 @@ function createDiscoveryRoutes(ctx) {
                 { title: 'OpenVibe.Events', url: 'https://openvibe.events', note: 'the durable event backbone' },
                 { title: 'OpenVibe.Services', url: 'https://openvibe.services', note: 'apps, keys and capability grants' },
             ],
-        }));
+        });
+        const body = llms.includes('\n## Optional\n')
+            ? llms.replace('\n## Optional\n', `\n${commandLine()}\n\n## Optional\n`)
+            : `${llms}\n${commandLine()}`;
+        res.type('text/plain').set('Cache-Control', TEXT).send(body);
     });
 
     r.get('/llms-full.txt', (_req, res) => {
@@ -106,7 +125,11 @@ function createDiscoveryRoutes(ctx) {
             summary: 'Every public page of OpenVibe.Today: the schedule, its events and channels, and the API.',
             base: site,
             maxBytes: 256 * 1024,
-            sections: [{ title: 'Pages', pages: entries }],
+            sections: [
+                // Recipes first so the 256 KiB truncation drops pages, never the command line.
+                { title: 'Command line', pages: [{ title: 'curl and jq recipes', url: abs('/llms.txt'), text: commandLine().replace(/^## Command line\n\n/, '') }] },
+                { title: 'Pages', pages: entries },
+            ],
         }));
     });
 
