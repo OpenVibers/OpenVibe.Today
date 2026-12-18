@@ -378,3 +378,6 @@ html.ov-motion .td-demo-toast { animation: td-toast 4.5s ease-in-out infinite; }
 
 /* Task 70 (12-16): Your agenda and Your brief are keyboard stops, so their chips need a visible ring (#983, #1734). */
 .sc-room-chips a:focus-visible { outline: 2px solid var(--room-accent, var(--accent, #f59e0b)); outline-offset: 2px; }
+
+/* Task 240: the home cards are keyboard stops, so give them a visible ring. */
+main .td-ev-link:focus-visible, main .td-agent-link:focus-visible, main .td-demo-btn:focus-visible, main .td-chip:focus-visible, main .td-more:focus-visible { outline: 2px solid var(--room-accent, var(--accent, #f59e0b)); outline-offset: 2px; }
