@@ -267,7 +267,7 @@ whose list cannot be stated is left out rather than guessed at.
 AGPL-3.0-only. See [LICENSE](LICENSE).
 
 <!-- versions:start -->
-- openvibe-contracts: v0.478.0
+- openvibe-contracts: v0.482.0
 - openvibe-sdk: v0.226.0
 - openvibe-shared: v4.477.0
 <!-- versions:end -->
