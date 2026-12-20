@@ -12,7 +12,9 @@ const cache = require('openvibe-shared/cache-policy');
 const { asyncRouter } = require('./router');
 
 const SITE_NAME = 'OpenVibe.Today';
-const DESCRIPTION = 'OpenVibe.Today keeps the network\'s shared calendar: one schedule for streams and events, reminders before they start, a private ICS feed, and a daily brief.';
+// The one home summary: JSON-LD, the llms summary, the served home route and
+// the layout fallback (identical literal there, pinned by test) all serve this.
+const DESCRIPTION = "OpenVibe.Today keeps the network's shared calendar: streams and events in one schedule, reminders before they start, a private ICS feed and a daily brief.";
 const DISALLOW = ['/auth/', '/api/', '/me', '/brief', '/schedule', '/internal'];
 
 function dayOf(ts) {
@@ -85,7 +87,7 @@ curl -fsS -H "Accept: text/markdown" "${abs('/')}" | head -20
             // files, /api/, /ics/ and /.well-known/ paths and other sites' links as they are).
             markdown: true,
             base: site,
-            summary: 'OpenVibe.Today is the network\'s time bus and calendar authority: a public schedule of streams and events, reminders sent through OpenVibe.Network, a private ICS feed per person, and a daily brief that includes what OpenVibe.Live\'s Rundown talked about yesterday.',
+            summary: DESCRIPTION,
             details: 'GET /api/v1/events lists public events (soonest first). GET /api/v1/events/:id is one event with JSON-LD on its page. A signed-in person schedules a stream or an event, changes it, cancels it and sets a reminder. GET /ics/@<username>.ics is a channel\'s public calendar; a person\'s private feed is at GET /ics/<token>.ics. Events are published as today.event.scheduled|updated|cancelled and live.stream.started|ended is consumed to move an event live and then done.',
             sections: [
                 { title: 'Start here', links: [

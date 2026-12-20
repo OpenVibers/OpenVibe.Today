@@ -53,7 +53,7 @@ const jq = (selector, body) => JSON.parse(execFileSync('jq', ['-c', selector], {
             assert.strictEqual(md.status, 200);
             assert.match(md.headers.get('content-type') || '', /^text\/markdown/);
             assert.ok(md.text.includes('canonical: "https://openvibe.today/"'), 'home Markdown twin names its canonical');
-            assert.ok(md.text.includes('# OpenVibe.Today:'), 'home Markdown twin answers with the public page');
+            assert.ok(md.text.includes('# Streams, events and reminders · OpenVibe.Today'), 'home Markdown twin answers with the public page');
             assert.strictEqual((await t.get('/')).headers.get('content-type')?.split(';')[0], 'text/html', 'browser still gets HTML');
         });
 
