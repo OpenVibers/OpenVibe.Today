@@ -75,10 +75,10 @@ function renderPage(o) {
     return shell.page({
         name: SITE_NAME,
         lang: 'en',
-        title: o.title || `${SITE_NAME}: ${TAGLINE}`,
+        title: o.title || 'Streams, events and reminders · OpenVibe.Today',
         titleSuffix: o.title ? ` · ${SITE_NAME}` : '',
         siteName: SITE_NAME,
-        description: o.description || `${SITE_NAME} — ${TAGLINE}`,
+        description: o.description || 'OpenVibe.Today keeps the network\'s shared calendar: streams and events in one schedule, reminders before they start, a private ICS feed and a daily brief.',
         canonical,
         agentLayer: o.agent === true,
         llms,

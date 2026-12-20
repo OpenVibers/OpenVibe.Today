@@ -17,7 +17,7 @@
 const express = require('express');
 const seo = require('openvibe-shared/seo');
 const { asyncRouter } = require('./router');
-const { createDiscoveryRoutes, homeJsonLd } = require('./discovery');
+const { createDiscoveryRoutes, homeJsonLd, DESCRIPTION } = require('./discovery');
 const { sameOrigin } = require('./principal');
 const { html, raw, notice, badge, time } = require('../render/html');
 const { send, SITE_NAME } = require('../render/layout');
@@ -87,7 +87,7 @@ function createPublicPageViews(ctx) {
             index: true, cache: PUBLIC_CACHE, agent: true,
             title: null,
             body: raw(views.home({ upcoming: rows, holidays, now, agents: liveAgents, schedules: plannedAgents, digest, signedIn: !!viewer })),
-            description: 'Streams, events and reminders across OpenVibe on one calendar: schedule a stream, get reminded, and subscribe in your own calendar app.',
+            description: DESCRIPTION,
             // Every row on the page is a dated, public event the reader can open: that is exactly one Event node.
             jsonLd: oneGraph([...homeJsonLd(config), ...rows.map((e) => eventJsonLd(e, config)), seo.jsonLd.organization()]),
         };
