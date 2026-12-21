@@ -149,11 +149,16 @@ curl -fsS -H "Accept: text/markdown" "${abs('/')}" | head -20
             from: new Date(now - 2 * 60 * 60_000).toISOString(),
             to: new Date(now + 60 * 86400_000).toISOString(),
             limit: 50,
+            endingAfter: new Date(now).toISOString(),
         });
         return rows.map((e) => {
             const url = abs(`/e/${encodeURIComponent(e.id)}`);
             const when = e.starts_at ? `Starts ${e.starts_at}${e.tz ? ` (${e.tz})` : ''}.` : '';
-            const desc = [e.kind, e.description, when].filter(Boolean).join(' · ').replace(/\s+/g, ' ').trim().slice(0, 500);
+            const head = [e.kind, String(e.description || '').replace(/\s+/g, ' ').trim()].filter(Boolean).join(' · ');
+            const tail = when ? (head ? ` · ${when}` : when) : '';
+            const room = Math.max(0, 500 - tail.length);
+            const excerpt = head.length > room ? `${head.slice(0, Math.max(0, room - 1)).trim()}…` : head;
+            const desc = `${excerpt}${tail}`;
             return {
                 title: String(e.title || 'Event').slice(0, 160),
                 link: url,

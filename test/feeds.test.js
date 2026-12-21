@@ -1,5 +1,7 @@
 'use strict';
 // RSS/Atom/JSON feeds for upcoming public events (seo.feedXml), ETag and 304, head links, llms Feeds line.
+// Public events only; a long description never hides the start time/zone; events after their known end
+// leave the feed (filtered before LIMIT), ongoing/future events stay, and empty/capped feeds keep stable validators.
 const assert = require('assert');
 const { boot, check, done } = require('./helpers/boot');
 
@@ -18,21 +20,27 @@ const assertAtomRfc4287 = (xml, name, url) => {
 };
 
 (async () => {
-    const t = await boot();
+    let clock = Date.parse('2026-12-21T10:00:00.000Z');
+    const t = await boot({ now: () => clock });
     const alice = t.network.addUser('alice');
-    const at = new Date(Date.now() + 2 * 60 * 60_000).toISOString();
-    const end = new Date(Date.now() + 3 * 60 * 60_000).toISOString();
+    const at = new Date(clock + 2 * 60 * 60_000).toISOString();
+    const end = new Date(clock + 3 * 60 * 60_000).toISOString();
     const make = async (body) => {
         const r = await t.get('/api/v1/events', { as: alice, json: { kind: 'stream', starts_at: at, ends_at: end, tz: 'UTC', ...body } });
         assert.strictEqual(r.status, 201, r.text);
         return r.json();
     };
+    const clearEvents = async () => { await t.ctx.s.db.exec('DELETE FROM today_events'); };
     const pub = await make({ title: 'Public Stream Night', description: 'A public event' });
+    const longEvent = await make({
+        title: 'Long Description Event', description: `${'y'.repeat(900)} tail`,
+        starts_at: new Date(clock + 4 * 60 * 60_000).toISOString(), ends_at: new Date(clock + 5 * 60 * 60_000).toISOString(), tz: 'America/New_York',
+    });
     const followers = await make({ title: 'Followers Only Secret', visibility: 'followers' });
     const cancelled = await make({ title: 'Cancelled Event Gone' });
     await t.get(`/api/v1/events/${cancelled.id}`, { as: alice, method: 'DELETE' });
     try {
-        await check('feed.xml/feed.atom: public events only, public cache and ETag/304', async () => {
+        await check('feed.xml/feed.atom/feed.json: public events only, long description keeps start/timezone, public cache and ETag/304', async () => {
             const rss = await t.get('/feed.xml');
             assert.strictEqual(rss.status, 200, rss.text);
             assert.match(rss.headers.get('content-type'), /^application\/rss\+xml/);
@@ -42,6 +50,7 @@ const assertAtomRfc4287 = (xml, name, url) => {
             assert.ok(rss.text.includes('<rss version="2.0"'));
             assert.ok(rss.text.includes('Public Stream Night'));
             assert.ok(rss.text.includes(`https://openvibe.today/e/${pub.id}`));
+            assert.ok(rss.text.includes(`Starts ${longEvent.starts_at} (America/New_York).`), 'long description keeps the start time and zone in RSS');
             for (const gone of ['Followers Only Secret', 'Cancelled Event Gone', followers.id, cancelled.id]) {
                 assert.ok(!rss.text.includes(gone), `${gone} stays out of RSS`);
             }
@@ -54,6 +63,7 @@ const assertAtomRfc4287 = (xml, name, url) => {
             assert.ok(atom.text.includes('<feed xmlns="http://www.w3.org/2005/Atom"'));
             assert.ok(atom.text.includes('href="https://openvibe.today/feed.atom"'));
             assert.ok(atom.text.includes('Public Stream Night'));
+            assert.ok(atom.text.includes(`Starts ${longEvent.starts_at} (America/New_York).`), 'long description keeps the start time and zone in Atom');
             assert.ok(!atom.text.includes('Followers Only Secret') && !atom.text.includes('Cancelled Event Gone'));
             const atom304 = await t.get('/feed.atom', { headers: { 'If-None-Match': atom.headers.get('etag') } });
             assert.strictEqual(atom304.status, 304);
@@ -73,18 +83,94 @@ const assertAtomRfc4287 = (xml, name, url) => {
             assert.strictEqual(feed.feed_url, 'https://openvibe.today/feed.json');
             assert.strictEqual(feed.description, 'Public streams and events on the OpenVibe network calendar, with reminders before they start.');
             assert.deepStrictEqual(feed.authors, [{ name: 'OpenVibe.Today', url: 'https://openvibe.today/' }]);
-            assert.strictEqual(feed.items.length, 1, 'only the public event is listed');
-            assert.strictEqual(feed.items[0].id, `urn:openvibe.today:event:${pub.id}`);
-            assert.strictEqual(feed.items[0].url, `https://openvibe.today/e/${pub.id}`);
-            assert.strictEqual(feed.items[0].title, 'Public Stream Night');
-            assert.ok(feed.items[0].content_text.includes('stream'));
-            assert.ok(feed.items[0].content_text.includes('A public event'));
-            assert.ok(feed.items[0].content_text.includes(`Starts ${at} (UTC).`));
-            assert.ok(feed.items[0].date_published && feed.items[0].date_modified);
+            assert.strictEqual(feed.items.length, 2, 'only the two public events are listed');
+            const itemPub = feed.items.find((it) => it.id === `urn:openvibe.today:event:${pub.id}`);
+            const itemLong = feed.items.find((it) => it.id === `urn:openvibe.today:event:${longEvent.id}`);
+            assert.ok(itemPub && itemLong);
+            assert.strictEqual(itemPub.url, `https://openvibe.today/e/${pub.id}`);
+            assert.strictEqual(itemPub.title, 'Public Stream Night');
+            assert.ok(itemPub.content_text.includes('stream'));
+            assert.ok(itemPub.content_text.includes('A public event'));
+            assert.ok(itemPub.content_text.includes(`Starts ${at} (UTC).`));
+            assert.ok(itemPub.date_published && itemPub.date_modified);
+            assert.ok(itemLong.content_text.endsWith(`Starts ${longEvent.starts_at} (America/New_York).`), 'JSON Feed keeps start and timezone after a long description');
+            assert.ok(itemLong.content_text.length <= 500, 'the excerpt remains bounded');
+            assert.ok(itemLong.content_text.includes('…'), 'the long prose is clipped, not the start time');
             for (const gone of ['Followers Only Secret', 'Cancelled Event Gone', followers.id, cancelled.id]) assert.ok(!json.text.includes(gone), `${gone} stays out of the JSON Feed`);
             assert.strictEqual((await t.get('/feed.json', { headers: { 'If-None-Match': json.headers.get('etag') } })).status, 304);
             assert.strictEqual((await t.get('/feed.json', { headers: { 'If-None-Match': '"stale"' } })).status, 200);
         });
+
+        await check('events leave after their known end, ongoing/future stay, and conditional refresh returns 200 then 304', async () => {
+            await clearEvents();
+            const base = clock;
+            const ongoing = await make({
+                title: 'Ongoing Event', starts_at: new Date(base + 60_000).toISOString(), ends_at: new Date(base + 60 * 60_000).toISOString(),
+            });
+            const future = await make({
+                title: 'Future Event', starts_at: new Date(base + 2 * 60 * 60_000).toISOString(), ends_at: new Date(base + 3 * 60 * 60_000).toISOString(),
+            });
+            const finishing = await make({
+                title: 'Finishing Event', starts_at: new Date(base + 60_000).toISOString(), ends_at: new Date(base + 120_000).toISOString(),
+            });
+            const idsOf = async (headers = {}) => {
+                const r = await t.get('/feed.json', { headers });
+                return { status: r.status, etag: r.headers.get('etag'), ids: (JSON.parse(r.text || '{}').items || []).map((it) => it.id) };
+            };
+
+            clock = base + 60_000; // before end: the finishing event is still in the feed
+            const before = await idsOf();
+            assert.strictEqual(before.ids.length, 3);
+            assert.ok(before.ids.includes(`urn:openvibe.today:event:${finishing.id}`));
+            assert.strictEqual((await idsOf({ 'If-None-Match': before.etag })).status, 304);
+
+            clock = base + 120_000; // at its known end: finished, excluded; ongoing (ends later) and future stay
+            const atEnd = await idsOf({ 'If-None-Match': before.etag });
+            assert.strictEqual(atEnd.status, 200, 'the old validator no longer matches after the event ends');
+            assert.deepStrictEqual(atEnd.ids.sort(), [`urn:openvibe.today:event:${ongoing.id}`, `urn:openvibe.today:event:${future.id}`].sort());
+            assert.notStrictEqual(atEnd.etag, before.etag);
+            assert.strictEqual((await idsOf({ 'If-None-Match': atEnd.etag })).status, 304, 'the new validator answers 304');
+
+            clock = base + 180_000; // after the known end: still excluded, ETag stable, conditional 304
+            const after = await idsOf({ 'If-None-Match': atEnd.etag });
+            assert.strictEqual(after.status, 304);
+            assert.strictEqual(after.etag, atEnd.etag);
+            const afterPlain = await idsOf();
+            assert.deepStrictEqual(afterPlain.ids.sort(), atEnd.ids.sort());
+        });
+
+        await check('completed events do not fill the 50-item cap, and an all-completed feed is empty with stable validators', async () => {
+            await clearEvents();
+            clock = Date.parse('2026-12-21T10:00:00.000Z');
+            const base = clock;
+            for (let i = 0; i < 50; i++) {
+                await make({
+                    title: `Completed Event ${i}`, starts_at: new Date(base + 60_000 + i * 1000).toISOString(),
+                    ends_at: new Date(base + 120_000 + i * 1000).toISOString(),
+                });
+            }
+            const future = await make({
+                title: 'Future After Fifty', starts_at: new Date(base + 2 * 60 * 60_000).toISOString(), ends_at: new Date(base + 3 * 60 * 60_000).toISOString(),
+            });
+            clock = base + 180_000; // all 50 completed, their starts are still inside the query window
+            const visible = await t.get('/feed.json');
+            assert.strictEqual(visible.status, 200, visible.text);
+            const shown = JSON.parse(visible.text).items;
+            assert.strictEqual(shown.length, 1, 'only the future event remains');
+            assert.deepStrictEqual(shown.map((it) => it.id), [`urn:openvibe.today:event:${future.id}`]);
+            assert.ok(!visible.text.includes('Completed Event'));
+
+            clock = base + 4 * 60 * 60_000; // after the future event ends too: empty feed with a stable ETag
+            const empty = await t.get('/feed.json');
+            assert.strictEqual(empty.status, 200, empty.text);
+            assert.deepStrictEqual(JSON.parse(empty.text).items, []);
+            assert.strictEqual(empty.headers.get('cache-control'), 'public, max-age=300');
+            assert.ok(empty.headers.get('etag'));
+            const emptyAgain = await t.get('/feed.json', { headers: { 'If-None-Match': empty.headers.get('etag') } });
+            assert.strictEqual(emptyAgain.status, 304, 'an unchanged empty feed revalidates with 304');
+            assert.strictEqual(emptyAgain.text, '');
+        });
+
         await check('head links on the public pages and llms.txt Feeds line', async () => {
             for (const path of ['/', '/developers']) {
                 const page = await t.get(path);
@@ -100,6 +186,9 @@ const assertAtomRfc4287 = (xml, name, url) => {
             assert.ok(/Feeds/.test(llms.text));
         });
         await check('Atom output is valid RFC 4287 with a feed-level author and entry updates', async () => {
+            await clearEvents();
+            clock = Date.parse('2026-12-21T10:00:00.000Z');
+            await make({ title: 'Atom Event', starts_at: new Date(clock + 60 * 60_000).toISOString(), ends_at: new Date(clock + 2 * 60 * 60_000).toISOString() });
             const r = await t.get('/feed.atom');
             assert.strictEqual(r.status, 200, r.text);
             assertAtomRfc4287(r.text, 'OpenVibe.Today', 'https://openvibe.today/');
@@ -108,4 +197,4 @@ const assertAtomRfc4287 = (xml, name, url) => {
         });
     } finally { await t.close(); }
     done();
-})();
+})().catch((e) => { console.error(e); process.exit(1); });
