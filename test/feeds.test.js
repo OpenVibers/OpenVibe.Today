@@ -1,5 +1,5 @@
 'use strict';
-// RSS/Atom feeds for upcoming public events (seo.feedXml), ETag and 304, head links, llms Feeds line.
+// RSS/Atom/JSON feeds for upcoming public events (seo.feedXml), ETag and 304, head links, llms Feeds line.
 const assert = require('assert');
 const { boot, check, done } = require('./helpers/boot');
 
@@ -58,6 +58,32 @@ const assertAtomRfc4287 = (xml, name, url) => {
             const atom304 = await t.get('/feed.atom', { headers: { 'If-None-Match': atom.headers.get('etag') } });
             assert.strictEqual(atom304.status, 304);
             assert.strictEqual((await t.get('/feed.atom', { headers: { 'If-None-Match': '"stale"' } })).status, 200);
+
+            const json = await t.get('/feed.json');
+            const jsonAgain = await t.get('/feed.json');
+            assert.strictEqual(json.status, 200, json.text);
+            assert.match(json.headers.get('content-type'), /^application\/feed\+json/);
+            assert.strictEqual(json.headers.get('cache-control'), 'public, max-age=300');
+            assert.ok(json.headers.get('etag'), 'JSON Feed ETag');
+            assert.strictEqual(json.text, jsonAgain.text, 'JSON Feed is byte-identical between calls');
+            const feed = JSON.parse(json.text);
+            assert.strictEqual(feed.version, 'https://jsonfeed.org/version/1.1');
+            assert.strictEqual(feed.title, 'OpenVibe.Today: upcoming public events');
+            assert.strictEqual(feed.home_page_url, 'https://openvibe.today/');
+            assert.strictEqual(feed.feed_url, 'https://openvibe.today/feed.json');
+            assert.strictEqual(feed.description, 'Public streams and events on the OpenVibe network calendar, with reminders before they start.');
+            assert.deepStrictEqual(feed.authors, [{ name: 'OpenVibe.Today', url: 'https://openvibe.today/' }]);
+            assert.strictEqual(feed.items.length, 1, 'only the public event is listed');
+            assert.strictEqual(feed.items[0].id, `urn:openvibe.today:event:${pub.id}`);
+            assert.strictEqual(feed.items[0].url, `https://openvibe.today/e/${pub.id}`);
+            assert.strictEqual(feed.items[0].title, 'Public Stream Night');
+            assert.ok(feed.items[0].content_text.includes('stream'));
+            assert.ok(feed.items[0].content_text.includes('A public event'));
+            assert.ok(feed.items[0].content_text.includes(`Starts ${at} (UTC).`));
+            assert.ok(feed.items[0].date_published && feed.items[0].date_modified);
+            for (const gone of ['Followers Only Secret', 'Cancelled Event Gone', followers.id, cancelled.id]) assert.ok(!json.text.includes(gone), `${gone} stays out of the JSON Feed`);
+            assert.strictEqual((await t.get('/feed.json', { headers: { 'If-None-Match': json.headers.get('etag') } })).status, 304);
+            assert.strictEqual((await t.get('/feed.json', { headers: { 'If-None-Match': '"stale"' } })).status, 200);
         });
         await check('head links on the public pages and llms.txt Feeds line', async () => {
             for (const path of ['/', '/developers']) {
@@ -65,10 +91,12 @@ const assertAtomRfc4287 = (xml, name, url) => {
                 assert.strictEqual(page.status, 200, path);
                 assert.ok(page.text.includes('type="application/rss+xml"') && page.text.includes('href="/feed.xml"'), `${path}: RSS link`);
                 assert.ok(page.text.includes('type="application/atom+xml"') && page.text.includes('href="/feed.atom"'), `${path}: Atom link`);
+                assert.ok(page.text.includes('type="application/feed+json"') && page.text.includes('href="/feed.json"'), `${path}: JSON Feed link`);
             }
             const llms = await t.get('/llms.txt');
             assert.ok(llms.text.includes('https://openvibe.today/feed.xml'));
             assert.ok(llms.text.includes('https://openvibe.today/feed.atom'));
+            assert.ok(llms.text.includes('https://openvibe.today/feed.json'));
             assert.ok(/Feeds/.test(llms.text));
         });
         await check('Atom output is valid RFC 4287 with a feed-level author and entry updates', async () => {

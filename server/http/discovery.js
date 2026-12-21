@@ -105,7 +105,7 @@ curl -fsS -H "Accept: text/markdown" "${abs('/')}" | head -20
             // llmstxt.org's "## Optional": what an agent may skip when it needs a shorter context.
             optional: [
                 { title: 'Sitemap', url: abs('/sitemap.xml') },
-                { title: 'Feeds', url: abs('/feed.xml'), note: `RSS and Atom (${abs('/feed.atom')}) for upcoming public events` },
+                { title: 'Feeds', url: abs('/feed.xml'), note: `RSS, Atom (${abs('/feed.atom')}) and JSON Feed (${abs('/feed.json')}) for upcoming public events` },
                 { title: 'Full text for language models', url: abs('/llms-full.txt') },
                 { title: 'Release metadata (JSON)', url: abs('/release.json') },
                 { title: 'OpenVibe.Network', url: 'https://openvibe.network', note: 'accounts, follows and notifications' },
@@ -172,19 +172,20 @@ curl -fsS -H "Accept: text/markdown" "${abs('/')}" | head -20
             link: abs('/'),
             description: 'Public streams and events on the OpenVibe network calendar, with reminders before they start.',
             language: 'en',
-            selfUrl: abs(format === 'rss' ? '/feed.xml' : '/feed.atom'),
+            selfUrl: abs(format === 'rss' ? '/feed.xml' : format === 'atom' ? '/feed.atom' : '/feed.json'),
             publisher: { name: SITE_NAME, url: abs('/') },
             updated: feedUpdatedOf(items),
             items,
         }, { format });
         const etag = `"${crypto.createHash('sha256').update(xml).digest('hex').slice(0, 32)}"`;
-        res.type(format === 'rss' ? 'application/rss+xml' : 'application/atom+xml').set('Cache-Control', 'public, max-age=300').set('ETag', etag);
+        res.type(format === 'rss' ? 'application/rss+xml' : format === 'atom' ? 'application/atom+xml' : 'application/feed+json').set('Cache-Control', 'public, max-age=300').set('ETag', etag);
         const inm = req.headers && req.headers['if-none-match'];
         if (inm && String(inm).split(',').some((t) => t.trim() === etag || t.trim() === `W/${etag}`)) return res.status(304).end();
         return res.send(xml);
     };
     r.get('/feed.xml', async (req, res) => { await sendFeed(req, res, 'rss'); });
     r.get('/feed.atom', async (req, res) => { await sendFeed(req, res, 'atom'); });
+    r.get('/feed.json', async (req, res) => { await sendFeed(req, res, 'json'); });
 
     return r;
 }
