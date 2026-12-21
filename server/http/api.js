@@ -29,6 +29,7 @@ const express = require('express');
 const { asyncRouter } = require('./router');
 const { sameOrigin } = require('./principal');
 const { parseTime, isIanaZone } = require('../events/validate');
+const { recordServed } = require('../feed-source');
 
 function createApi(ctx) {
     const { config, s, principal, events, feeds, follows, agenda, brief, mine } = ctx;
@@ -113,6 +114,7 @@ function createApi(ctx) {
         const limit = req.query.limit == null || req.query.limit === '' ? 50 : Number.parseInt(req.query.limit, 10);
         if (!Number.isFinite(limit) || limit < 1) return invalid(res, 'limit', 'limit must be from 1 to 100');
         const rows = await events.listPublic({ channel, from: from.toISOString(), to: to.toISOString(), limit });
+        await recordServed(s.db, rows.map((row) => row.id));
         res.set('Cache-Control', 'public, max-age=60');
         return res.json({ from: from.toISOString(), to: to.toISOString(), count: rows.length, events: rows });
     });

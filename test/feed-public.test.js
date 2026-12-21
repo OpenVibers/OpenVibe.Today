@@ -93,7 +93,13 @@ const IDS = {
                 assert.strictEqual(it.url, `https://openvibe.today/e/${encodeURIComponent(it.id)}`);
                 assert.ok(it.text.startsWith('Starts '), it.text);
                 assert.ok(it.text.endsWith(' UTC') || it.text.includes(' UTC · '), it.text);
-                assert.deepStrictEqual(normaliseItem(it, { origin: 'https://openvibe.today' }), it);
+                const standard = { ...it };
+                delete standard.starts_at;
+                assert.deepStrictEqual(normaliseItem(standard, { origin: 'https://openvibe.today' }), standard);
+                assert.ok(Number.isFinite(Date.parse(it.starts_at)), 'structured starts_at is present');
+                const label = /^Starts (\d{4}-\d{2}-\d{2}) (\d{2}:\d{2}) UTC/.exec(it.text);
+                assert.ok(label, it.text);
+                assert.strictEqual(Date.parse(it.starts_at), Date.parse(`${label[1]}T${label[2]}:00Z`), 'starts_at matches the card label');
             }
             const [live, hostile, noDesc, old] = body.items;
             assert.strictEqual(live.title, 'Coming up: Live planning room');
@@ -129,7 +135,7 @@ const IDS = {
             assert.deepStrictEqual(body.withdrawn, []);
             assert.deepStrictEqual(body.restored, []);
             for (const it of body.items) {
-                assert.deepStrictEqual(Object.keys(it).sort(), ['actor', 'at', 'id', 'kind', 'text', 'title', 'type', 'url']);
+                assert.deepStrictEqual(Object.keys(it).sort(), ['actor', 'at', 'id', 'kind', 'starts_at', 'text', 'title', 'type', 'url']);
                 assert.deepStrictEqual(it.actor, { subject: ownerSubject });
                 assert.strictEqual(it.counts, undefined);
                 assert.strictEqual(it.visibility, undefined);

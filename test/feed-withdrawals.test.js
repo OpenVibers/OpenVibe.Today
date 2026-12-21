@@ -144,11 +144,108 @@ const iso = (ms) => new Date(ms).toISOString();
             assert.deepStrictEqual(r.json().items.map((i) => i.at), [iso(clock - H), iso(clock - 5 * H)]);
             assert.deepStrictEqual(r.json().withdrawn, []);
             assert.deepStrictEqual(r.json().restored, []);
-            // Narrowing again preserves the still-public older event without withdrawing or re-restoring it.
+            // Narrowing again preserves the still-public older event; because its withdrawn flag is never cleared
+            // by another reader's wider GET, it still arrives in restored so Network's 50-item poll can see it.
             r = await feed(1);
             assert.deepStrictEqual(r.json().items.map((i) => i.id), ['tev_FEEDWB00000000001']);
             assert.deepStrictEqual(r.json().withdrawn, [], 'still-upcoming public history outside the page is preserved');
-            assert.deepStrictEqual(r.json().restored, [], 'active history already served inside the page is not re-announced');
+            assert.deepStrictEqual(r.json().restored.map((i) => i.id), ['tev_FEEDWA00000000001']);
+            assert.strictEqual(r.json().restored[0].at, iso(clock - 5 * H));
+            assert.strictEqual(r.json().restored[0].starts_at, iso(clock + 20 * H));
+            const narrowEtag = r.headers.get('etag');
+            assert.strictEqual((await feed(1, { 'If-None-Match': narrowEtag })).status, 304, 'narrow restored response stays 304-stable');
+        });
+
+        await check('a wider GET does not clear a restoration before the narrower Network poll; reschedule updates starts_at and text', async () => {
+            await reset();
+            clock = Date.parse('2026-12-20T12:00:00Z');
+            await seed({ id: 'tev_FEEDWC00000000001', title: 'Oldest restore', startsAt: clock + 20 * H, createdAt: clock - 5 * H });
+            await seed({ id: 'tev_FEEDWD00000000001', title: 'Middle restore', startsAt: clock + 30 * H, createdAt: clock - 3 * H });
+            await seed({ id: 'tev_FEEDWE00000000001', title: 'Newest restore', startsAt: clock + 40 * H, createdAt: clock - 1 * H });
+            let r = await feed(50);
+            assert.deepStrictEqual(r.json().items.map((i) => i.id), ['tev_FEEDWE00000000001', 'tev_FEEDWD00000000001', 'tev_FEEDWC00000000001']);
+            // Withdraw the oldest, republish, then let a 3-item reader see all three before a 1-item Network poll.
+            await db.exec("UPDATE today_events SET status = 'cancelled' WHERE id = $1", ['tev_FEEDWC00000000001']);
+            r = await feed(50);
+            assert.deepStrictEqual(r.json().withdrawn, [{ id: 'tev_FEEDWC00000000001', type: 'event' }]);
+            await db.exec("UPDATE today_events SET status = 'scheduled' WHERE id = $1", ['tev_FEEDWC00000000001']);
+            r = await feed(3);
+            assert.deepStrictEqual(r.json().items.map((i) => i.id), ['tev_FEEDWE00000000001', 'tev_FEEDWD00000000001', 'tev_FEEDWC00000000001']);
+            assert.deepStrictEqual(r.json().restored, []);
+            r = await feed(1);
+            assert.deepStrictEqual(r.json().items.map((i) => i.id), ['tev_FEEDWE00000000001']);
+            assert.deepStrictEqual(r.json().restored.map((i) => i.id), ['tev_FEEDWC00000000001'], 'wider GET did not consume the restoration');
+            assert.strictEqual(r.json().restored[0].at, iso(clock - 5 * H));
+            const etag = r.headers.get('etag');
+            assert.strictEqual((await feed(1, { 'If-None-Match': etag })).status, 304);
+            // Rescheduling changes both the card text label and the structured starts_at in the same response.
+            await db.exec('UPDATE today_events SET starts_at = $2::timestamptz WHERE id = $1', ['tev_FEEDWE00000000001', iso(clock + 50 * H)]);
+            r = await feed(50);
+            const rescheduled = r.json().items.find((i) => i.id === 'tev_FEEDWE00000000001');
+            assert.strictEqual(rescheduled.starts_at, iso(clock + 50 * H));
+            assert.ok(rescheduled.text.startsWith('Starts 2026-12-22 14:00 UTC'), rescheduled.text);
+            assert.strictEqual(rescheduled.at, iso(clock - H), 'reschedule keeps the original publication time');
+            assert.deepStrictEqual(r.json().restored, [], 'served inside the page, so not duplicated in restored');
+            r = await feed(1);
+            assert.deepStrictEqual(r.json().restored.map((i) => i.id), ['tev_FEEDWC00000000001']);
+            assert.strictEqual(r.json().restored[0].starts_at, iso(clock + 20 * H));
+        });
+
+        await check('legacy /api/v1/events reads are tracked for withdrawals while aging stays history', async () => {
+            await reset();
+            clock = Date.parse('2026-12-20T12:00:00Z');
+            await seed({ id: 'tev_FEEDWL00000000001', title: 'Legacy read event', startsAt: clock + 5 * H, createdAt: clock - 2 * H });
+            const legacy = await t.get(`/api/v1/events?from=${encodeURIComponent(iso(clock))}&to=${encodeURIComponent(iso(clock + 60 * 24 * H))}&limit=100`);
+            assert.strictEqual(legacy.status, 200, legacy.text);
+            assert.ok(legacy.text.includes('Legacy read event'));
+            const tracked = await db.prepare('SELECT withdrawn FROM today_feed_publications WHERE source_id = ?').get('tev_FEEDWL00000000001');
+            assert.ok(tracked, 'the legacy events reader records its served event in the same receipt');
+            assert.strictEqual(Number(tracked.withdrawn), 0);
+            // It becomes followers-only before the new feed ever served it: explicit withdrawal still happens.
+            await db.exec("UPDATE today_events SET visibility = 'followers' WHERE id = $1", ['tev_FEEDWL00000000001']);
+            let r = await feed(50);
+            assert.deepStrictEqual(r.json().items, []);
+            assert.deepStrictEqual(r.json().withdrawn, [{ id: 'tev_FEEDWL00000000001', type: 'event' }]);
+
+            // A legacy-served public event that merely starts is aging history, never a withdrawal.
+            await reset();
+            await seed({ id: 'tev_FEEDWL00000000002', title: 'Aging legacy event', startsAt: clock + 2 * H, createdAt: clock - H });
+            const legacyAging = await t.get(`/api/v1/events?from=${encodeURIComponent(iso(clock))}&to=${encodeURIComponent(iso(clock + 60 * 24 * H))}&limit=100`);
+            assert.strictEqual(legacyAging.status, 200, legacyAging.text);
+            clock = clock + 3 * H;
+            r = await feed(50);
+            assert.deepStrictEqual(r.json().items, []);
+            assert.deepStrictEqual(r.json().withdrawn, [], 'legacy-served public event that started is not withdrawn');
+            const row = await db.prepare('SELECT withdrawn FROM today_feed_publications WHERE source_id = ?').get('tev_FEEDWL00000000002');
+            assert.strictEqual(Number(row.withdrawn), 0);
+        });
+
+        await check('a first-read event that becomes private during the read is withdrawn, not left in items', async () => {
+            await reset();
+            clock = Date.parse('2026-12-20T12:00:00Z');
+            const raceId = 'tev_FEEDWR00000000001';
+            await seed({ id: raceId, title: 'Race secret event', description: 'Race secret description', startsAt: clock + 5 * H, createdAt: clock - H });
+            const origQuery = db.query;
+            let fired = false;
+            db.query = async function patchedQuery(sql, params) {
+                if (!fired && typeof sql === 'string' && sql.includes('INSERT INTO today_feed_publications')) {
+                    fired = true;
+                    await origQuery.call(db, "UPDATE today_events SET visibility = 'followers' WHERE id = $1", [raceId]);
+                }
+                return await origQuery.call(db, sql, params);
+            };
+            try {
+                const r = await feed(50);
+                assert.strictEqual(fired, true, 'the read hook ran on the first-read insert');
+                assert.strictEqual(r.status, 200, r.text);
+                assert.deepStrictEqual(r.json().items, [], 'first-read event made private during the read is not served');
+                assert.deepStrictEqual(r.json().withdrawn, [{ id: raceId, type: 'event' }]);
+                assert.ok(!r.text.includes('Race secret event') && !r.text.includes('Race secret description'));
+                const row = await db.prepare('SELECT withdrawn FROM today_feed_publications WHERE source_id = ?').get(raceId);
+                assert.strictEqual(Number(row.withdrawn), 1);
+            } finally {
+                db.query = origQuery;
+            }
         });
 
         await check('withdrawal wins over items and restored before serialization and ETag', async () => {

@@ -62,10 +62,6 @@ const WITHDRAWN_SQL = `SELECT p.source_id
         AND e.visibility = 'public' AND e.status <> 'cancelled'
     WHERE e.id IS NULL
     ORDER BY p.source_id ASC`;
-const CLEAR_WITHDRAWN_SQL = `UPDATE today_feed_publications p
-    SET withdrawn = false
-    FROM unnest($1::text[]) AS served(source_id)
-    WHERE p.source_id = served.source_id AND p.withdrawn = true`;
 const RESTORED_SQL = `SELECT e.id, e.owner_subject, e.title, e.description, e.starts_at, e.created_at, e.updated_at
     FROM today_feed_publications p
     JOIN today_events e ON e.id = p.source_id
@@ -134,6 +130,7 @@ function feedItems(rows, { now = Date.now() } = {}) {
             text: [whenLabel(startsMs), description].filter(Boolean).join(' · '),
             url: `${ORIGIN}/e/${encodeURIComponent(id)}`,
             at: new Date(occurredMs).toISOString(),
+            starts_at: new Date(startsMs).toISOString(),
         };
         // Public event owner as attribution (same subject the legacy reader uses); non-user system owners have none.
         const owner = SUBJECT_RE.test(String(row.owner_subject || '')) ? String(row.owner_subject) : null;
@@ -141,6 +138,25 @@ function feedItems(rows, { now = Date.now() } = {}) {
         out.push(item);
     }
     return out;
+}
+
+/**
+ * Record events served by Today's legacy public events API (GET /api/v1/events, used by Network's older Today
+ * reader) in the same internal publication receipt, so a legacy-only event that later becomes followers-only,
+ * cancelled or deleted is explicitly withdrawn by the feed source. Only valid event ids are stored.
+ */
+async function recordServed(db, ids) {
+    if (!db || typeof db.query !== 'function') return 0;
+    const valid = [...new Set((Array.isArray(ids) ? ids : [])
+        .map((v) => (typeof v === 'string' ? v : (v && typeof v === 'object' ? v.id : '')))
+        .filter((id) => typeof id === 'string' && ID_RE.test(id)))];
+    if (!valid.length) return 0;
+    await db.query(
+        `INSERT INTO today_feed_publications (source_id)
+         SELECT unnest($1::text[]) ON CONFLICT (source_id) DO NOTHING`,
+        [valid],
+    );
+    return valid.length;
 }
 
 /**
@@ -180,6 +196,22 @@ function createTodayFeed({ s, log = console, now } = {}) {
         return await db.tx(async () => {
             const rows = await db.many(CURRENT_SQL, [nowIso, untilIso, asked]);
             const page = feedItems(rows, { now: at });
+            const candidateIds = [...new Set(page.map((it) => it.id))];
+            // Record every candidate BEFORE the withdrawal check: a first read of an event that becomes
+            // followers-only/cancelled between the page read and the check is then explicitly withdrawn (and
+            // filtered from items), rather than leaking into items and only being noticed on a later poll.
+            if (candidateIds.length) {
+                await db.query(
+                    `INSERT INTO today_feed_publications (source_id)
+                     SELECT unnest($1::text[]) ON CONFLICT (source_id) DO NOTHING`,
+                    [candidateIds],
+                );
+            }
+            // Default withdrawn flags survive other readers' GETs; inside the page a restored row is in items,
+            // outside the page it keeps arriving in restored at its original timestamp until every reader has it.
+            const rrows = await db.many(RESTORED_SQL, [nowIso, untilIso]);
+            // The final withdrawal pass runs after all item/restoration reads, so an event made private during
+            // this read (including its first read) is named in withdrawn and filtered out of both lists.
             await db.query(MARK_WITHDRAWN_SQL);
             const wrows = await db.many(WITHDRAWN_SQL);
             const withdrawn = (Array.isArray(wrows) ? wrows : [])
@@ -188,19 +220,9 @@ function createTodayFeed({ s, log = console, now } = {}) {
                 .filter((r) => ID_RE.test(r.id))
                 .sort((a, b) => a.id.localeCompare(b.id));
             const wkeys = new Set(withdrawn.map((r) => r.id));
-            // Withdrawal wins over the page: a visibility/cancel change racing the read never leaves the row in both.
+            // Withdrawal wins over the page/restored lists before serialization and ETag.
             const items = page.filter((it) => !wkeys.has(it.id));
-            if (items.length) {
-                const ids = [...new Set(items.map((it) => it.id))];
-                await db.query(
-                    `INSERT INTO today_feed_publications (source_id)
-                     SELECT unnest($1::text[]) ON CONFLICT (source_id) DO NOTHING`,
-                    [ids],
-                );
-                await db.query(CLEAR_WITHDRAWN_SQL, [ids]);
-            }
             const served = new Set(items.map((it) => it.id));
-            const rrows = await db.many(RESTORED_SQL, [nowIso, untilIso]);
             const restored = feedItems(rrows, { now: at })
                 .filter((it) => !served.has(it.id) && !wkeys.has(it.id));
             return { items, withdrawn, restored: sortItems(restored) };
@@ -234,6 +256,8 @@ function createTodayFeed({ s, log = console, now } = {}) {
             const it = normaliseItem(x, { origin: ORIGIN });
             if (!it) continue;
             if (wseen.has(it.id) || seen.has(it.id)) continue;
+            const startsMs = x && x.starts_at != null ? Date.parse(String(x.starts_at)) : NaN;
+            if (Number.isFinite(startsMs)) it.starts_at = new Date(startsMs).toISOString();
             seen.add(it.id);
             items.push(it);
             if (items.length >= limit) break;
@@ -245,6 +269,8 @@ function createTodayFeed({ s, log = console, now } = {}) {
             const it = normaliseItem(x, { origin: ORIGIN });
             if (!it) continue;
             if (wseen.has(it.id) || seen.has(it.id) || rseen.has(it.id)) continue;
+            const startsMs = x && x.starts_at != null ? Date.parse(String(x.starts_at)) : NaN;
+            if (Number.isFinite(startsMs)) it.starts_at = new Date(startsMs).toISOString();
             rseen.add(it.id);
             restored.push(it);
         }
@@ -261,6 +287,6 @@ function createTodayFeed({ s, log = console, now } = {}) {
 }
 
 module.exports = {
-    createTodayFeed, feedItems, cleanText, whenLabel, clampLimit,
+    createTodayFeed, feedItems, recordServed, cleanText, whenLabel, clampLimit,
     SITE, SITE_NAME, ORIGIN, FEED_PATH, PATH, MAX_LIMIT, WINDOW_DAYS, TITLE_MAX, DESCRIPTION_MAX,
 };
