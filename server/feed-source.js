@@ -49,18 +49,27 @@ const CURRENT_SQL = `SELECT id, owner_subject, title, description, starts_at, cr
       AND starts_at > $1::timestamptz AND starts_at <= $2::timestamptz
     ORDER BY created_at DESC, id DESC
     LIMIT $3`;
+// Every existing event is a candidate for a legacy Network card (written by the old /api/v1/events reader before
+// this receipt existed), so seed receipts from the events table on every read before checking withdrawals.
+const BACKFILL_SQL = `INSERT INTO today_feed_publications (source_id)
+    SELECT id FROM today_events
+    ON CONFLICT (source_id) DO NOTHING`;
+// A tracked event is stale and must be withdrawn when it disappeared, became followers-only/cancelled, or was
+// rescheduled beyond the 60-day upcoming window (its old card has a wrong start). A still-public event that merely
+// started (starts_at <= window end, including the past) is aging history and keeps its card.
 const MARK_WITHDRAWN_SQL = `UPDATE today_feed_publications p
     SET withdrawn = true
     WHERE p.withdrawn = false
       AND NOT EXISTS (
         SELECT 1 FROM today_events e
         WHERE e.id = p.source_id AND e.visibility = 'public' AND e.status <> 'cancelled'
+          AND e.starts_at <= $1::timestamptz
       )`;
 const WITHDRAWN_SQL = `SELECT p.source_id
     FROM today_feed_publications p
     LEFT JOIN today_events e ON e.id = p.source_id
         AND e.visibility = 'public' AND e.status <> 'cancelled'
-    WHERE e.id IS NULL
+    WHERE e.id IS NULL OR e.starts_at > $1::timestamptz
     ORDER BY p.source_id ASC`;
 const RESTORED_SQL = `SELECT e.id, e.owner_subject, e.title, e.description, e.starts_at, e.created_at, e.updated_at
     FROM today_feed_publications p
@@ -197,9 +206,11 @@ function createTodayFeed({ s, log = console, now } = {}) {
             const rows = await db.many(CURRENT_SQL, [nowIso, untilIso, asked]);
             const page = feedItems(rows, { now: at });
             const candidateIds = [...new Set(page.map((it) => it.id))];
-            // Record every candidate BEFORE the withdrawal check: a first read of an event that becomes
+            // Seed receipts for pre-upgrade cards (existing events the old reader may have served) and then record
+            // every current page candidate BEFORE the withdrawal check: a first read of an event that becomes
             // followers-only/cancelled between the page read and the check is then explicitly withdrawn (and
             // filtered from items), rather than leaking into items and only being noticed on a later poll.
+            await db.query(BACKFILL_SQL);
             if (candidateIds.length) {
                 await db.query(
                     `INSERT INTO today_feed_publications (source_id)
@@ -210,10 +221,11 @@ function createTodayFeed({ s, log = console, now } = {}) {
             // Default withdrawn flags survive other readers' GETs; inside the page a restored row is in items,
             // outside the page it keeps arriving in restored at its original timestamp until every reader has it.
             const rrows = await db.many(RESTORED_SQL, [nowIso, untilIso]);
-            // The final withdrawal pass runs after all item/restoration reads, so an event made private during
-            // this read (including its first read) is named in withdrawn and filtered out of both lists.
-            await db.query(MARK_WITHDRAWN_SQL);
-            const wrows = await db.many(WITHDRAWN_SQL);
+            // The final withdrawal pass runs after all item/restoration reads, so an event made private, cancelled,
+            // deleted or rescheduled beyond the window during this read is named in withdrawn and filtered out of
+            // both lists; still-public aging history stays.
+            await db.query(MARK_WITHDRAWN_SQL, [untilIso]);
+            const wrows = await db.many(WITHDRAWN_SQL, [untilIso]);
             const withdrawn = (Array.isArray(wrows) ? wrows : [])
                 .filter((r) => r && typeof r === 'object' && r.source_id != null)
                 .map((r) => ({ id: String(r.source_id), type: 'event' }))

@@ -284,6 +284,98 @@ const iso = (ms) => new Date(ms).toISOString();
             assert.ok(!fakeRes.body.includes('Race event'), 'withdrawn title never reaches the serialized cached response');
             assert.ok(!fakeRes.body.includes('Race secret description'), 'withdrawn text never reaches the serialized cached response');
         });
+
+        await check('pre-upgrade cards reconcile from an empty receipt table across bounded, empty and 304 polls while aging history stays', async () => {
+            await reset();
+            clock = Date.parse('2026-12-20T12:00:00Z');
+            const preFollow = 'tev_FEEDPRE0000000001';
+            const preCancel = 'tev_FEEDPRE0000000002';
+            const preAging = 'tev_FEEDPRE0000000003';
+            const upcomingNew = 'tev_FEEDPRE0000000004';
+            // Simulate the pre-upgrade state: existing events (some already followers-only/cancelled, plus a
+            // still-public event that has started) and today_feed_publications completely empty.
+            await seed({ id: preFollow, title: 'Pre followers secret', startsAt: clock + 5 * H, createdAt: clock - 4 * H, visibility: 'followers' });
+            await seed({ id: preCancel, title: 'Pre cancelled secret', startsAt: clock + 6 * H, createdAt: clock - 3 * H, status: 'cancelled' });
+            await seed({ id: preAging, title: 'Public aging history', startsAt: clock - H, createdAt: clock - 2 * H });
+            await seed({ id: upcomingNew, title: 'Upcoming new', startsAt: clock + 10 * H, createdAt: clock - H });
+            assert.strictEqual(Number(await db.prepare('SELECT count(*)::int AS n FROM today_feed_publications').get().then((r) => r.n)), 0);
+
+            // A bounded (limit=1) first poll still reconciles every pre-upgrade stale card via withdrawals, leaves
+            // still-public aging history in Network, and is stable behind its ETag/304.
+            let r = await feed(1);
+            assert.strictEqual(r.status, 200, r.text);
+            assert.deepStrictEqual(r.json().items.map((i) => i.id), [upcomingNew]);
+            assert.deepStrictEqual(r.json().withdrawn.map((w) => w.id), [preCancel, preFollow].sort());
+            assert.ok(!r.text.includes('Pre followers secret') && !r.text.includes('Pre cancelled secret') && !r.text.includes('Public aging history'));
+            const boundedEtag = r.headers.get('etag');
+            assert.strictEqual((await feed(1, { 'If-None-Match': boundedEtag })).status, 304);
+            const receipts = await db.prepare('SELECT source_id, withdrawn FROM today_feed_publications ORDER BY source_id').all();
+            assert.deepStrictEqual(receipts.map((x) => x.source_id), [preFollow, preCancel, preAging, upcomingNew]);
+            assert.strictEqual(Number(receipts.find((x) => x.source_id === preAging).withdrawn), 0, 'aging public history is never marked withdrawn');
+            assert.strictEqual(Number(receipts.find((x) => x.source_id === preCancel).withdrawn), 1);
+
+            // Make the last upcoming event followers-only: the feed becomes empty, still names every stale
+            // pre-upgrade card (plus the newly private one), and keeps the still-public started history.
+            await db.exec("UPDATE today_events SET visibility = 'followers' WHERE id = $1", [upcomingNew]);
+            r = await feed(1);
+            assert.strictEqual(r.status, 200, r.text);
+            assert.deepStrictEqual(r.json().items, []);
+            assert.deepStrictEqual(r.json().withdrawn.map((w) => w.id), [preCancel, preFollow, upcomingNew].sort());
+            assert.ok(!r.json().withdrawn.some((w) => w.id === preAging), 'started public history is not withdrawn in the empty feed');
+            const emptyEtag = r.headers.get('etag');
+            assert.strictEqual((await feed(1, { 'If-None-Match': emptyEtag })).status, 304);
+            const cache304 = await feed(1, { 'If-None-Match': emptyEtag });
+            assert.strictEqual(cache304.status, 304);
+        });
+
+        await check('a public reschedule beyond 60 days retires the stale card and returning in-window restores the original position', async () => {
+            await reset();
+            clock = Date.parse('2026-12-20T12:00:00Z');
+            const rescheduled = 'tev_FEEDRES0000000001';
+            const newer = 'tev_FEEDRES0000000002';
+            await seed({ id: rescheduled, title: 'Moved festival', startsAt: clock + 5 * H, createdAt: clock - 5 * H });
+            await seed({ id: newer, title: 'Another festival', startsAt: clock + 6 * H, createdAt: clock - H });
+            let r = await feed(50);
+            assert.strictEqual(r.status, 200, r.text);
+            assert.deepStrictEqual(r.json().items.map((i) => i.id), [newer, rescheduled]);
+            const oldItem = r.json().items.find((i) => i.id === rescheduled);
+            assert.ok(oldItem.text.startsWith('Starts 2026-12-20 17:00 UTC'));
+            assert.strictEqual(oldItem.starts_at, iso(clock + 5 * H));
+            const oldEtag = r.headers.get('etag');
+
+            // Public reschedule past the 60-day window: the old upcoming date/starts_at card is retired, not left stale.
+            await db.exec('UPDATE today_events SET starts_at = $2::timestamptz WHERE id = $1', [rescheduled, iso(clock + 90 * 24 * H)]);
+            r = await feed(50, { 'If-None-Match': oldEtag });
+            assert.strictEqual(r.status, 200, 'retiring a beyond-window reschedule invalidates the old ETag');
+            assert.notStrictEqual(r.headers.get('etag'), oldEtag);
+            assert.deepStrictEqual(r.json().items.map((i) => i.id), [newer]);
+            assert.deepStrictEqual(r.json().withdrawn, [{ id: rescheduled, type: 'event' }]);
+            assert.ok(!r.text.includes('Moved festival') && !r.text.includes('2026-12-20 17:00 UTC'), 'stale date/title leave the cached response');
+            assert.deepStrictEqual(r.json().restored, []);
+            const withdrawnEtag = r.headers.get('etag');
+            assert.strictEqual((await feed(50, { 'If-None-Match': withdrawnEtag })).status, 304);
+            assert.deepStrictEqual((await feed(50)).json().withdrawn, [{ id: rescheduled, type: 'event' }], 'retirement stays durable');
+
+            // Reschedule back inside the window: inside a narrow page it arrives in restored with fresh text and
+            // starts_at at the original publication timestamp; a wider page serves it in items at the original order.
+            await db.exec('UPDATE today_events SET starts_at = $2::timestamptz WHERE id = $1', [rescheduled, iso(clock + 20 * H)]);
+            r = await feed(1);
+            assert.strictEqual(r.status, 200, r.text);
+            assert.deepStrictEqual(r.json().items.map((i) => i.id), [newer]);
+            assert.deepStrictEqual(r.json().withdrawn, []);
+            assert.deepStrictEqual(r.json().restored.map((i) => i.id), [rescheduled]);
+            assert.strictEqual(r.json().restored[0].at, iso(clock - 5 * H), 'original publication position kept');
+            assert.strictEqual(r.json().restored[0].starts_at, iso(clock + 20 * H), 'structured start is the new date');
+            assert.ok(r.json().restored[0].text.startsWith('Starts 2026-12-21 08:00 UTC'), r.json().restored[0].text);
+            const restoredEtag = r.headers.get('etag');
+            assert.strictEqual((await feed(1, { 'If-None-Match': restoredEtag })).status, 304);
+            r = await feed(50);
+            assert.deepStrictEqual(r.json().items.map((i) => i.id), [newer, rescheduled]);
+            assert.strictEqual(r.json().items.find((i) => i.id === rescheduled).starts_at, iso(clock + 20 * H));
+            assert.ok(r.json().items.find((i) => i.id === rescheduled).text.startsWith('Starts 2026-12-21 08:00 UTC'));
+            assert.deepStrictEqual(r.json().withdrawn, []);
+            assert.deepStrictEqual(r.json().restored, []);
+        });
     } finally {
         await t.close();
     }

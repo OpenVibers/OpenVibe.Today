@@ -119,9 +119,11 @@ const IDS = {
             assert.ok(!/[\u0000-\u001f\u007f]/.test(hostile.title) && !/[\u0000-\u001f\u007f]/.test(hostile.text), 'no control characters');
             assert.ok(!/alert|script/i.test(hostile.title + ' ' + hostile.text), 'script markup never reaches the card');
 
+            assert.deepStrictEqual(body.withdrawn, [IDS.cancelled, IDS.far, IDS.followers].sort().map((id) => ({ id, type: 'event' })),
+                'pre-upgrade non-public, cancelled and beyond-window cards are explicitly withdrawn; aging history is not');
             for (const gone of [
                 'Followers Secret', 'Cancelled Secret', 'Past Event', 'Past Live', 'Far Future Event', 'Invalid Id Event',
-                IDS.followers, IDS.cancelled, IDS.past, IDS.pastLive, IDS.far, IDS.badId, IDS.blankTitle,
+                IDS.past, IDS.pastLive, IDS.badId, IDS.blankTitle,
             ]) {
                 assert.ok(!r.text.includes(gone), `${gone} stays out of the feed`);
             }
@@ -132,7 +134,7 @@ const IDS = {
             assert.strictEqual(r.status, 200, r.text);
             const body = r.json();
             assert.deepStrictEqual(Object.keys(body).sort(), ['generated_at', 'items', 'restored', 'site', 'site_name', 'withdrawn']);
-            assert.deepStrictEqual(body.withdrawn, []);
+            assert.deepStrictEqual(body.withdrawn, [IDS.cancelled, IDS.far, IDS.followers].sort().map((id) => ({ id, type: 'event' })));
             assert.deepStrictEqual(body.restored, []);
             for (const it of body.items) {
                 assert.deepStrictEqual(Object.keys(it).sort(), ['actor', 'at', 'id', 'kind', 'starts_at', 'text', 'title', 'type', 'url']);
