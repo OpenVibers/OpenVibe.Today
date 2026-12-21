@@ -30,6 +30,7 @@
  */
 const crypto = require('crypto');
 const { normaliseItem, FEED_PATH } = require('openvibe-shared/feed-source');
+const { decodePayload } = require('./http/principal');
 
 const SITE = 'today';
 const SITE_NAME = 'Today';
@@ -42,6 +43,8 @@ const TITLE_MAX = 140;
 const DESCRIPTION_MAX = 220;
 const ID_RE = /^[A-Za-z0-9._:~-]{1,160}$/;
 const SUBJECT_RE = /^usr_[0-9A-HJKMNP-TV-Z]{26}$/;
+// Terminal withdrawal status (cancelled or erased) is only for OpenVibe.Network's reconciler, never anonymous readers.
+const FEED_RECONCILE_CAP = 'today.feed.reconcile';
 
 const CURRENT_SQL = `SELECT id, owner_subject, title, description, starts_at, created_at, updated_at
     FROM today_events
@@ -49,11 +52,6 @@ const CURRENT_SQL = `SELECT id, owner_subject, title, description, starts_at, cr
       AND starts_at > $1::timestamptz AND starts_at <= $2::timestamptz
     ORDER BY created_at DESC, id DESC
     LIMIT $3`;
-// Every existing event is a candidate for a legacy Network card (written by the old /api/v1/events reader before
-// this receipt existed), so seed receipts from the events table on every read before checking withdrawals.
-const BACKFILL_SQL = `INSERT INTO today_feed_publications (source_id)
-    SELECT id FROM today_events
-    ON CONFLICT (source_id) DO NOTHING`;
 // A tracked event is stale and must be withdrawn when it disappeared, became followers-only/cancelled, or was
 // rescheduled beyond the 60-day upcoming window (its old card has a wrong start). A still-public event that merely
 // started (starts_at <= window end, including the past) is aging history and keeps its card.
@@ -176,7 +174,7 @@ async function recordServed(db, ids) {
  *   list() → newest public upcoming events by created_at (then id), at most 1..100 rows
  *   handler → CORS *, cache 60 s, ETag/304, 503 feed.unavailable, plus explicit withdrawals and restorations
  */
-function createTodayFeed({ s, log = console, now } = {}) {
+function createTodayFeed({ s, log = console, now, principal = null } = {}) {
     const clock = typeof now === 'function' ? now : (() => s.now());
     const db = s.db;
     const clockMs = () => {
@@ -197,7 +195,7 @@ function createTodayFeed({ s, log = console, now } = {}) {
      * Current public items + explicit withdrawals + restored outside-page republished events. Read, tracking
      * and withdrawal query run in one transaction; withdrawal wins over items/restored before serialization.
      */
-    async function serve({ limit = 50 } = {}) {
+    async function serve({ limit = 50, includeTerminal = false } = {}) {
         if (typeof db.tx !== 'function' || typeof db.query !== 'function') {
             throw new TypeError('createTodayFeed.serve: db.tx and db.query are required');
         }
@@ -209,11 +207,10 @@ function createTodayFeed({ s, log = console, now } = {}) {
             const rows = await db.many(CURRENT_SQL, [nowIso, untilIso, asked]);
             const page = feedItems(rows, { now: at });
             const candidateIds = [...new Set(page.map((it) => it.id))];
-            // Seed receipts for pre-upgrade cards (existing events the old reader may have served) and then record
-            // every current page candidate BEFORE the withdrawal check: a first read of an event that becomes
+            // Record every current page candidate BEFORE the withdrawal check: a first read of an event that becomes
             // followers-only/cancelled between the page read and the check is then explicitly withdrawn (and
-            // filtered from items), rather than leaking into items and only being noticed on a later poll.
-            await db.query(BACKFILL_SQL);
+            // filtered from items), rather than leaking into items and only being noticed on a later poll. Rows
+            // never served on a page get no receipt here; pre-upgrade public rows are seeded by migration 0007.
             if (candidateIds.length) {
                 await db.query(
                     `INSERT INTO today_feed_publications (source_id)
@@ -232,7 +229,8 @@ function createTodayFeed({ s, log = console, now } = {}) {
             const withdrawn = (Array.isArray(wrows) ? wrows : [])
                 .filter((r) => r && typeof r === 'object' && r.source_id != null)
                 .map((r) => {
-                    const permanent = r.permanent === true || r.permanent === 1 || r.permanent === '1' || r.permanent === 't' || r.permanent === 'true';
+                    const permanent = includeTerminal
+                        && (r.permanent === true || r.permanent === 1 || r.permanent === '1' || r.permanent === 't' || r.permanent === 'true');
                     return { id: String(r.source_id), type: 'event', ...(permanent ? { permanent: true } : {}) };
                 })
                 .filter((r) => ID_RE.test(r.id))
@@ -247,12 +245,28 @@ function createTodayFeed({ s, log = console, now } = {}) {
         });
     }
 
+    async function isReconcileService(req) {
+        const header = String((req.headers && req.headers.authorization) || '');
+        if (!header.startsWith('Bearer ') || !principal || typeof principal.resolve !== 'function') return false;
+        const token = header.slice(7).trim();
+        const payload = decodePayload(token);
+        if (!payload || typeof payload.sub !== 'string' || !payload.sub.startsWith('svc:')) return false;
+        let resolved;
+        try { resolved = await principal.resolve(req); } catch { return false; }
+        if (!resolved || resolved.error || !resolved.principal || resolved.principal.kind !== 'app') return false;
+        const p = resolved.principal;
+        if (!String(p.requester || '').startsWith('service:')) return false;
+        const caps = Array.isArray(p.claims && p.claims.cap) ? p.claims.cap : String((p.claims && p.claims.cap) || '').split(/[\s,]+/);
+        return caps.includes(FEED_RECONCILE_CAP);
+    }
+
     async function handler(req, res) {
-        res.set({ 'Access-Control-Allow-Origin': '*', 'Content-Type': 'application/json; charset=utf-8', 'X-Content-Type-Options': 'nosniff' });
+        res.set({ 'Access-Control-Allow-Origin': '*', 'Content-Type': 'application/json; charset=utf-8', 'X-Content-Type-Options': 'nosniff', Vary: 'Authorization' });
         const limit = clampLimit(req.query && req.query.limit);
+        const serviceReconcile = await isReconcileService(req);
         let out;
         try {
-            out = await serve({ limit });
+            out = await serve({ limit, includeTerminal: serviceReconcile });
         } catch (err) {
             if (log && log.warn) log.warn(`[feed-source] ${SITE}: ${err && err.message}`);
             res.set('Cache-Control', 'no-store');
@@ -265,7 +279,7 @@ function createTodayFeed({ s, log = console, now } = {}) {
             const id = String(w.id);
             if (wseen.has(id)) continue;
             wseen.add(id);
-            withdrawn.push({ id, type: 'event', ...(w.permanent === true ? { permanent: true } : {}) });
+            withdrawn.push({ id, type: 'event', ...(serviceReconcile && w.permanent === true ? { permanent: true } : {}) });
         }
         withdrawn.sort((a, b) => a.type.localeCompare(b.type) || a.id.localeCompare(b.id));
         const seen = new Set();
@@ -295,7 +309,10 @@ function createTodayFeed({ s, log = console, now } = {}) {
         sortItems(restored);
         const body = JSON.stringify({ site: SITE, site_name: SITE_NAME, items, withdrawn, restored });
         const tag = `"${crypto.createHash('sha1').update(body).digest('base64url').slice(0, 27)}"`;
-        res.set({ 'Cache-Control': 'public, max-age=60', ETag: tag });
+        res.set({
+            'Cache-Control': serviceReconcile ? 'private, no-store' : 'public, max-age=60',
+            ETag: tag,
+        });
         const inm = String((req.get && req.get('if-none-match')) || '').replace(/^W\//, '');
         if (inm && inm === tag) return res.status(304).end();
         return res.status(200).send(`${body.slice(0, -1)},"generated_at":"${new Date(clockMs()).toISOString()}"}`);
@@ -305,6 +322,6 @@ function createTodayFeed({ s, log = console, now } = {}) {
 }
 
 module.exports = {
-    createTodayFeed, feedItems, recordServed, cleanText, whenLabel, clampLimit,
+    createTodayFeed, feedItems, recordServed, cleanText, whenLabel, clampLimit, FEED_RECONCILE_CAP,
     SITE, SITE_NAME, ORIGIN, FEED_PATH, PATH, MAX_LIMIT, WINDOW_DAYS, TITLE_MAX, DESCRIPTION_MAX,
 };

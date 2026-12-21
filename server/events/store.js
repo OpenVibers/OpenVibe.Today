@@ -81,10 +81,10 @@ function createEventsStore({ s, log = console }) {
         return await db.maybe('SELECT * FROM today_events WHERE id = $1', [id]);
     }
 
-    async function byIdForViewer(id, subject) {
+    async function byIdForViewer(id, subject, { service = false } = {}) {
         const row = await byId(id);
         if (!row) return null;
-        if (row.visibility === 'followers' && row.owner_subject !== subject) return null;
+        if (!service && row.visibility === 'followers' && row.owner_subject !== subject) return null;
         return row;
     }
 

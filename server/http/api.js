@@ -29,7 +29,7 @@ const express = require('express');
 const { asyncRouter } = require('./router');
 const { sameOrigin } = require('./principal');
 const { parseTime, isIanaZone } = require('../events/validate');
-const { recordServed } = require('../feed-source');
+const { recordServed, FEED_RECONCILE_CAP } = require('../feed-source');
 
 function createApi(ctx) {
     const { config, s, principal, events, feeds, follows, agenda, brief, mine } = ctx;
@@ -120,8 +120,13 @@ function createApi(ctx) {
     });
 
     r.get('/events/:id', async (req, res) => {
-        const subject = req.principal.kind === 'user' ? req.principal.subject : null;
-        const row = await events.byIdForViewer(String(req.params.id || ''), subject);
+        const p = req.principal;
+        const subject = p.kind === 'user' ? p.subject : null;
+        // A first-party service reconciling Today's public cards may ask for the event's terminal/public state,
+        // including a followers-only or cancelled event that is hidden from anonymous readers.
+        const caps = Array.isArray(p.claims && p.claims.cap) ? p.claims.cap : String((p.claims && p.claims.cap) || '').split(/[\s,]+/);
+        const reconcile = p.kind === 'app' && String(p.requester || '').startsWith('service:') && caps.includes(FEED_RECONCILE_CAP);
+        const row = await events.byIdForViewer(String(req.params.id || ''), subject, { service: reconcile });
         if (!row) return refuse(res, 404, 'today.not_found', 'No such event.');
         if (row.visibility === 'public') res.set('Cache-Control', 'public, max-age=60');
         return res.json(events.wire(row));
