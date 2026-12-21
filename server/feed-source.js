@@ -65,11 +65,14 @@ const MARK_WITHDRAWN_SQL = `UPDATE today_feed_publications p
         WHERE e.id = p.source_id AND e.visibility = 'public' AND e.status <> 'cancelled'
           AND e.starts_at <= $1::timestamptz
       )`;
-const WITHDRAWN_SQL = `SELECT p.source_id
+const WITHDRAWN_SQL = `SELECT p.source_id,
+           (e.id IS NULL OR e.status = 'cancelled') AS permanent
     FROM today_feed_publications p
     LEFT JOIN today_events e ON e.id = p.source_id
-        AND e.visibility = 'public' AND e.status <> 'cancelled'
-    WHERE e.id IS NULL OR e.starts_at > $1::timestamptz
+    WHERE e.id IS NULL
+       OR e.status = 'cancelled'
+       OR e.visibility <> 'public'
+       OR e.starts_at > $1::timestamptz
     ORDER BY p.source_id ASC`;
 const RESTORED_SQL = `SELECT e.id, e.owner_subject, e.title, e.description, e.starts_at, e.created_at, e.updated_at
     FROM today_feed_publications p
@@ -228,7 +231,10 @@ function createTodayFeed({ s, log = console, now } = {}) {
             const wrows = await db.many(WITHDRAWN_SQL, [untilIso]);
             const withdrawn = (Array.isArray(wrows) ? wrows : [])
                 .filter((r) => r && typeof r === 'object' && r.source_id != null)
-                .map((r) => ({ id: String(r.source_id), type: 'event' }))
+                .map((r) => {
+                    const permanent = r.permanent === true || r.permanent === 1 || r.permanent === '1' || r.permanent === 't' || r.permanent === 'true';
+                    return { id: String(r.source_id), type: 'event', ...(permanent ? { permanent: true } : {}) };
+                })
                 .filter((r) => ID_RE.test(r.id))
                 .sort((a, b) => a.id.localeCompare(b.id));
             const wkeys = new Set(withdrawn.map((r) => r.id));
@@ -259,7 +265,7 @@ function createTodayFeed({ s, log = console, now } = {}) {
             const id = String(w.id);
             if (wseen.has(id)) continue;
             wseen.add(id);
-            withdrawn.push({ id, type: 'event' });
+            withdrawn.push({ id, type: 'event', ...(w.permanent === true ? { permanent: true } : {}) });
         }
         withdrawn.sort((a, b) => a.type.localeCompare(b.type) || a.id.localeCompare(b.id));
         const seen = new Set();

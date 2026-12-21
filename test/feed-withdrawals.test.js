@@ -72,24 +72,24 @@ const iso = (ms) => new Date(ms).toISOString();
             await db.exec("UPDATE today_events SET status = 'cancelled' WHERE id = $1", ['tev_FEEDWNEW000000001']);
             r = await feed(50);
             assert.deepStrictEqual(r.json().items.map((i) => i.id), ['tev_FEEDWOLD000000001']);
-            assert.deepStrictEqual(r.json().withdrawn, [{ id: 'tev_FEEDWNEW000000001', type: 'event' }]);
+            assert.deepStrictEqual(r.json().withdrawn, [{ id: 'tev_FEEDWNEW000000001', type: 'event', permanent: true }]);
             await db.exec("UPDATE today_events SET status = 'cancelled' WHERE id = $1", ['tev_FEEDWOLD000000001']);
             r = await feed(50);
             assert.deepStrictEqual(r.json().items, []);
             assert.deepStrictEqual(r.json().withdrawn, [
-                { id: 'tev_FEEDWNEW000000001', type: 'event' }, { id: 'tev_FEEDWOLD000000001', type: 'event' },
+                { id: 'tev_FEEDWNEW000000001', type: 'event', permanent: true }, { id: 'tev_FEEDWOLD000000001', type: 'event', permanent: true },
             ]);
             const emptyEtag = r.headers.get('etag');
             assert.strictEqual((await feed(50, { 'If-None-Match': emptyEtag })).status, 304);
             assert.deepStrictEqual((await feed(50)).json().withdrawn, [
-                { id: 'tev_FEEDWNEW000000001', type: 'event' }, { id: 'tev_FEEDWOLD000000001', type: 'event' },
+                { id: 'tev_FEEDWNEW000000001', type: 'event', permanent: true }, { id: 'tev_FEEDWOLD000000001', type: 'event', permanent: true },
             ]);
 
             // Deleted event also withdraws (last item / missing row).
             await db.exec('DELETE FROM today_events WHERE id = $1', ['tev_FEEDWNEW000000001']);
             r = await feed(50);
             assert.deepStrictEqual(r.json().withdrawn, [
-                { id: 'tev_FEEDWNEW000000001', type: 'event' }, { id: 'tev_FEEDWOLD000000001', type: 'event' },
+                { id: 'tev_FEEDWNEW000000001', type: 'event', permanent: true }, { id: 'tev_FEEDWOLD000000001', type: 'event', permanent: true },
             ]);
 
             // Aging: make both events public again, then let the old one start. Starting a still-public event is
@@ -122,7 +122,7 @@ const iso = (ms) => new Date(ms).toISOString();
 
             await db.exec("UPDATE today_events SET status = 'cancelled' WHERE id = $1", ['tev_FEEDWA00000000001']);
             r = await feed(50);
-            assert.deepStrictEqual(r.json().withdrawn, [{ id: 'tev_FEEDWA00000000001', type: 'event' }]);
+            assert.deepStrictEqual(r.json().withdrawn, [{ id: 'tev_FEEDWA00000000001', type: 'event', permanent: true }]);
             const cancelledEtag = r.headers.get('etag');
             assert.strictEqual((await feed(50, { 'If-None-Match': cancelledEtag })).status, 304);
 
@@ -167,7 +167,7 @@ const iso = (ms) => new Date(ms).toISOString();
             // Withdraw the oldest, republish, then let a 3-item reader see all three before a 1-item Network poll.
             await db.exec("UPDATE today_events SET status = 'cancelled' WHERE id = $1", ['tev_FEEDWC00000000001']);
             r = await feed(50);
-            assert.deepStrictEqual(r.json().withdrawn, [{ id: 'tev_FEEDWC00000000001', type: 'event' }]);
+            assert.deepStrictEqual(r.json().withdrawn, [{ id: 'tev_FEEDWC00000000001', type: 'event', permanent: true }]);
             await db.exec("UPDATE today_events SET status = 'scheduled' WHERE id = $1", ['tev_FEEDWC00000000001']);
             r = await feed(3);
             assert.deepStrictEqual(r.json().items.map((i) => i.id), ['tev_FEEDWE00000000001', 'tev_FEEDWD00000000001', 'tev_FEEDWC00000000001']);
