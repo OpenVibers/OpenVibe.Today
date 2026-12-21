@@ -4,7 +4,7 @@
  * /api/v1 — OpenVibe.Today's JSON API.
  *
  *   GET    /events?channel=&from=&to=&limit=   public events, soonest first, cached 60 s
- *   GET    /events/:id                         one event (owner sees a followers-only one; cancelled answers)
+ *   GET    /events/:id                         one event (hidden/cancelled are 404 except to the owner)
  *   POST   /events                             schedule a stream or an event (signed in, Idempotency-Key honoured)
  *   PATCH  /events/:id                         change one (owner; seq + 1)
  *   DELETE /events/:id                         cancel one (owner; idempotent)
@@ -29,7 +29,6 @@ const express = require('express');
 const { asyncRouter } = require('./router');
 const { sameOrigin } = require('./principal');
 const { parseTime, isIanaZone } = require('../events/validate');
-const { recordServed, FEED_RECONCILE_CAP } = require('../feed-source');
 
 function createApi(ctx) {
     const { config, s, principal, events, feeds, follows, agenda, brief, mine } = ctx;
@@ -113,22 +112,38 @@ function createApi(ctx) {
         const channel = typeof req.query.channel === 'string' && req.query.channel.trim() ? req.query.channel.trim().replace(/^@/, '').slice(0, 64) : null;
         const limit = req.query.limit == null || req.query.limit === '' ? 50 : Number.parseInt(req.query.limit, 10);
         if (!Number.isFinite(limit) || limit < 1) return invalid(res, 'limit', 'limit must be from 1 to 100');
-        const rows = await events.listPublic({ channel, from: from.toISOString(), to: to.toISOString(), limit });
-        await recordServed(s.db, rows.map((row) => row.id));
+        // HEAD and If-None-Match:* can return without ever showing these event IDs.
+        // Specific validators still attest to a previously visible representation on a 304.
+        const wildcardNotModified = String(req.get('if-none-match') || '').trim() === '*' && req.fresh;
+        const witness = req.method !== 'HEAD' && !wildcardNotModified;
+        const rows = await events.listPublic({ channel, from: from.toISOString(), to: to.toISOString(), limit, witness });
         res.set('Cache-Control', 'public, max-age=60');
         return res.json({ from: from.toISOString(), to: to.toISOString(), count: rows.length, events: rows });
     });
 
     r.get('/events/:id', async (req, res) => {
+        const id = String(req.params.id || '');
         const p = req.principal;
+        const absent = () => refuse(res, 404, 'today.not_found', 'No such event.');
+        if (req.query.feed_status === '1') {
+            res.set('Cache-Control', 'private, no-store').vary('Authorization');
+            // Same signed principal middleware as the rest of the API; no cookie, delegated
+            // person or other service can request the Network-owned reconciliation status.
+            if (p.kind === 'app' && p.requester === 'service:network' && p.claims?.actor_type === 'service'
+                && p.claims.project_id == null && p.claims.person == null
+                && Array.isArray(p.claims.cap) && p.claims.cap.includes('today.feed.reconcile')) {
+                const row = await events.forFeedReconciliation(id);
+                if (!row) return absent();
+                // Internal reconciliation values are never cached or conditionally served.
+                return res.type('json').end(JSON.stringify(row.event ? events.wire(row.event) : row));
+            }
+        }
         const subject = p.kind === 'user' ? p.subject : null;
-        // A first-party service reconciling Today's public cards may ask for the event's terminal/public state,
-        // including a followers-only or cancelled event that is hidden from anonymous readers.
-        const caps = Array.isArray(p.claims && p.claims.cap) ? p.claims.cap : String((p.claims && p.claims.cap) || '').split(/[\s,]+/);
-        const reconcile = p.kind === 'app' && String(p.requester || '').startsWith('service:') && caps.includes(FEED_RECONCILE_CAP);
-        const row = await events.byIdForViewer(String(req.params.id || ''), subject, { service: reconcile });
-        if (!row) return refuse(res, 404, 'today.not_found', 'No such event.');
-        if (row.visibility === 'public') res.set('Cache-Control', 'public, max-age=60');
+        const row = await events.byIdForViewer(id, subject);
+        if (!row || (row.status === 'cancelled' && row.owner_subject !== subject)) return absent();
+        if (row.visibility === 'public' && row.status !== 'cancelled' && req.query.feed_status !== '1') {
+            res.set('Cache-Control', 'public, max-age=60');
+        }
         return res.json(events.wire(row));
     });
 

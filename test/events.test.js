@@ -112,9 +112,10 @@ const iso = (ms) => new Date(ms).toISOString();
         const cancelled = await t.ctx.s.db.many("SELECT * FROM today_outbox WHERE topic = 'today.event.cancelled' AND payload->>'event_id' = $1", [id]);
         assert.strictEqual(cancelled.length, 1);
         assert.strictEqual(await t.ctx.s.db.value('SELECT COUNT(*)::int AS n FROM today_reminders WHERE event_id = $1', [id]), 0);
-        const get = await t.get(`/api/v1/events/${id}`);
+        const get = await t.get(`/api/v1/events/${id}`, { as: alice });
         assert.strictEqual(get.status, 200);
         assert.strictEqual(get.json().status, 'cancelled');
+        assert.strictEqual((await t.get(`/api/v1/events/${id}`)).status, 404);
     });
 
     await check('PATCH is refused once cancelled, and another owner is 404', async () => {

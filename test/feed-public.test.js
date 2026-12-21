@@ -119,11 +119,7 @@ const IDS = {
             assert.ok(!/[\u0000-\u001f\u007f]/.test(hostile.title) && !/[\u0000-\u001f\u007f]/.test(hostile.text), 'no control characters');
             assert.ok(!/alert|script/i.test(hostile.title + ' ' + hostile.text), 'script markup never reaches the card');
 
-            assert.deepStrictEqual(body.withdrawn, [],
-                'never-public, cancelled and beyond-window rows are not disclosed as withdrawals');
-            const seeded = await t.ctx.s.db.prepare('SELECT source_id FROM today_feed_publications ORDER BY source_id').all();
-            assert.ok(!seeded.some((r) => [IDS.followers, IDS.cancelled, IDS.far].includes(r.source_id)),
-                'never-public rows never enter the publication receipt');
+            assert.deepStrictEqual(body.withdrawn, [], 'pre-upgrade rows without publication evidence are not withdrawals');
             for (const gone of [
                 'Followers Secret', 'Cancelled Secret', 'Past Event', 'Past Live', 'Far Future Event', 'Invalid Id Event',
                 IDS.past, IDS.pastLive, IDS.badId, IDS.blankTitle,
@@ -183,10 +179,10 @@ const IDS = {
 
         await check('malformed rows are skipped and updated_at can supply at', async () => {
             const db = t.ctx.s.db;
-            const many = db.many;
+            const maybe = db.maybe;
             const goodStarts = iso(NOW + 6 * H);
             const fallbackAt = iso(NOW - 30 * 60_000);
-            db.many = async () => ([
+            db.maybe = async (sql, ...args) => !sql.includes('WITH upcoming AS') ? await maybe.call(db,sql,...args) : ({ items: [
                 { id: 'bad id with spaces', title: 'Bad id', description: null, starts_at: goodStarts, created_at: iso(NOW), updated_at: iso(NOW) },
                 { id: 'tev_FEEDBADSTART00001', title: 'Bad start', description: null, starts_at: 'not-a-date', created_at: iso(NOW), updated_at: iso(NOW) },
                 { id: 'tev_FEEDNOAT000000001', title: 'No at', description: null, starts_at: goodStarts, created_at: 'nope', updated_at: 'also nope' },
@@ -195,7 +191,7 @@ const IDS = {
                 { id: 'tev_FEEDCANCELLED0001', title: 'Cancelled', description: null, starts_at: goodStarts, created_at: iso(NOW), updated_at: iso(NOW), status: 'cancelled' },
                 { id: 'tev_FEEDFALLBACKAT01', title: 'Fallback time', description: null, starts_at: goodStarts, created_at: 'not-a-time', updated_at: fallbackAt },
                 null, 'not a row',
-            ]);
+            ], withdrawn: [], restored: [] });
             try {
                 const r = await t.get('/api/v1/feed/public');
                 assert.strictEqual(r.status, 200, r.text);
@@ -203,14 +199,17 @@ const IDS = {
                 assert.deepStrictEqual(items.map((it) => it.id), ['tev_FEEDFALLBACKAT01']);
                 assert.strictEqual(items[0].at, fallbackAt);
             } finally {
-                db.many = many;
+                db.maybe = maybe;
             }
         });
 
         await check('database failure answers 503 feed.unavailable rather than crashing', async () => {
             const db = t.ctx.s.db;
-            const many = db.many;
-            db.many = async () => { throw new Error('database down'); };
+            const maybe = db.maybe;
+            db.maybe = async (sql, ...args) => {
+                if (sql.includes('WITH upcoming AS')) throw new Error('database down');
+                return maybe.call(db, sql, ...args);
+            };
             try {
                 const r = await t.get('/api/v1/feed/public');
                 assert.strictEqual(r.status, 503, r.text);
@@ -220,7 +219,7 @@ const IDS = {
                 assert.ok(body.error);
                 assert.ok(!r.text.includes('database down'), 'the internal error message is not served');
             } finally {
-                db.many = many;
+                db.maybe = maybe;
             }
             const restored = await t.get('/api/v1/feed/public');
             assert.strictEqual(restored.status, 200, restored.text);

@@ -22,15 +22,15 @@
  * table (event id only, never content). A later response includes `withdrawn: [{ type: 'event', id }]` for each
  * previously-served event that became followers-only, cancelled or deleted — at every position (oldest, newest,
  * last item, empty feed, beyond the page limit and across 304 refreshes). Events that merely age out because
- * they started or left the 60-day window remain public history and are never withdrawn. Withdrawal always wins
+ * they started remain public history and are never withdrawn. A previously-served event moved beyond the
+ * 60-day window is instead withdrawn until it returns. Withdrawal always wins
  * over `items` and `restored` before serialization and the ETag is computed. A withdrawn event made public and
  * upcoming again returns inside `items` at its original position/timestamp when inside the page, or as a full
  * item in `restored` with its original `at` when below the page limit so Network can restore it at the original
- * position.
+ * position. Terminal reasons belong only to the authenticated reconciliation lookup.
  */
 const crypto = require('crypto');
 const { normaliseItem, FEED_PATH } = require('openvibe-shared/feed-source');
-const { decodePayload } = require('./http/principal');
 
 const SITE = 'today';
 const SITE_NAME = 'Today';
@@ -43,8 +43,6 @@ const TITLE_MAX = 140;
 const DESCRIPTION_MAX = 220;
 const ID_RE = /^[A-Za-z0-9._:~-]{1,160}$/;
 const SUBJECT_RE = /^usr_[0-9A-HJKMNP-TV-Z]{26}$/;
-// Terminal withdrawal status (cancelled or erased) is only for OpenVibe.Network's reconciler, never anonymous readers.
-const FEED_RECONCILE_CAP = 'today.feed.reconcile';
 
 const CURRENT_SQL = `SELECT id, owner_subject, title, description, starts_at, created_at, updated_at
     FROM today_events
@@ -52,33 +50,28 @@ const CURRENT_SQL = `SELECT id, owner_subject, title, description, starts_at, cr
       AND starts_at > $1::timestamptz AND starts_at <= $2::timestamptz
     ORDER BY created_at DESC, id DESC
     LIMIT $3`;
-// A tracked event is stale and must be withdrawn when it disappeared, became followers-only/cancelled, or was
-// rescheduled beyond the 60-day upcoming window (its old card has a wrong start). A still-public event that merely
-// started (starts_at <= window end, including the past) is aging history and keeps its card.
-const MARK_WITHDRAWN_SQL = `UPDATE today_feed_publications p
-    SET withdrawn = true
-    WHERE p.withdrawn = false
-      AND NOT EXISTS (
-        SELECT 1 FROM today_events e
-        WHERE e.id = p.source_id AND e.visibility = 'public' AND e.status <> 'cancelled'
-          AND e.starts_at <= $1::timestamptz
-      )`;
-const WITHDRAWN_SQL = `SELECT p.source_id,
-           (e.id IS NULL OR e.status = 'cancelled') AS permanent
+// Only witnessed public cards can be withdrawn or restored. 0007's old seed rows
+// are deliberately unverified; pre-upgrade Network cards use its own known-ID reconciliation.
+const WITHDRAWN_SQL = `SELECT p.source_id
     FROM today_feed_publications p
     LEFT JOIN today_events e ON e.id = p.source_id
-    WHERE e.id IS NULL
-       OR e.status = 'cancelled'
-       OR e.visibility <> 'public'
-       OR e.starts_at > $1::timestamptz
-    ORDER BY p.source_id ASC`;
+    WHERE p.publicly_served AND (e.id IS NULL OR e.status = 'cancelled'
+       OR e.visibility <> 'public' OR e.starts_at > $2::timestamptz)`;
 const RESTORED_SQL = `SELECT e.id, e.owner_subject, e.title, e.description, e.starts_at, e.created_at, e.updated_at
     FROM today_feed_publications p
     JOIN today_events e ON e.id = p.source_id
-    WHERE p.withdrawn = true
+    WHERE p.publicly_served AND p.withdrawn
       AND e.visibility = 'public' AND e.status <> 'cancelled'
-      AND e.starts_at > $1::timestamptz AND e.starts_at <= $2::timestamptz
-    ORDER BY e.created_at DESC, e.id DESC`;
+      AND e.starts_at > $1::timestamptz AND e.starts_at <= $2::timestamptz`;
+// One database snapshot gives the chosen page, restorations and tombstones the same visibility.
+const SNAPSHOT_SQL = `WITH upcoming AS (${CURRENT_SQL}),
+    retired AS (${WITHDRAWN_SQL}), republished AS (${RESTORED_SQL})
+    SELECT
+        COALESCE((SELECT jsonb_agg(u ORDER BY u.created_at DESC, u.id DESC) FROM upcoming u), '[]'::jsonb) AS items,
+        COALESCE((SELECT jsonb_agg(r.source_id ORDER BY r.source_id) FROM retired r), '[]'::jsonb) AS withdrawn,
+        COALESCE((SELECT jsonb_agg(r ORDER BY r.created_at DESC, r.id DESC) FROM republished r), '[]'::jsonb) AS restored`;
+const MARK_WITHDRAWN_SQL = `UPDATE today_feed_publications SET withdrawn = true
+    WHERE publicly_served AND NOT withdrawn AND source_id = ANY($1::text[])`;
 
 /** Plain words for a feed card: no markup, no control characters, one line, trimmed and bounded. */
 function cleanText(value, max) {
@@ -162,8 +155,10 @@ async function recordServed(db, ids) {
         .filter((id) => typeof id === 'string' && ID_RE.test(id)))];
     if (!valid.length) return 0;
     await db.query(
-        `INSERT INTO today_feed_publications (source_id)
-         SELECT unnest($1::text[]) ON CONFLICT (source_id) DO NOTHING`,
+        `INSERT INTO today_feed_publications (source_id, publicly_served)
+         SELECT unnest($1::text[]), true
+         ON CONFLICT (source_id) DO UPDATE SET publicly_served = true, withdrawn = false
+         WHERE NOT today_feed_publications.publicly_served`,
         [valid],
     );
     return valid.length;
@@ -174,7 +169,7 @@ async function recordServed(db, ids) {
  *   list() → newest public upcoming events by created_at (then id), at most 1..100 rows
  *   handler → CORS *, cache 60 s, ETag/304, 503 feed.unavailable, plus explicit withdrawals and restorations
  */
-function createTodayFeed({ s, log = console, now, principal = null } = {}) {
+function createTodayFeed({ s, log = console, now } = {}) {
     const clock = typeof now === 'function' ? now : (() => s.now());
     const db = s.db;
     const clockMs = () => {
@@ -195,7 +190,7 @@ function createTodayFeed({ s, log = console, now, principal = null } = {}) {
      * Current public items + explicit withdrawals + restored outside-page republished events. Read, tracking
      * and withdrawal query run in one transaction; withdrawal wins over items/restored before serialization.
      */
-    async function serve({ limit = 50, includeTerminal = false } = {}) {
+    async function serve({ limit = 50, witness = true } = {}) {
         if (typeof db.tx !== 'function' || typeof db.query !== 'function') {
             throw new TypeError('createTodayFeed.serve: db.tx and db.query are required');
         }
@@ -204,69 +199,34 @@ function createTodayFeed({ s, log = console, now, principal = null } = {}) {
         const nowIso = new Date(at).toISOString();
         const untilIso = new Date(at + WINDOW_MS).toISOString();
         return await db.tx(async () => {
-            const rows = await db.many(CURRENT_SQL, [nowIso, untilIso, asked]);
-            const page = feedItems(rows, { now: at });
-            const candidateIds = [...new Set(page.map((it) => it.id))];
-            // Record every current page candidate BEFORE the withdrawal check: a first read of an event that becomes
-            // followers-only/cancelled between the page read and the check is then explicitly withdrawn (and
-            // filtered from items), rather than leaking into items and only being noticed on a later poll. Rows
-            // never served on a page get no receipt here; pre-upgrade public rows are seeded by migration 0007.
-            if (candidateIds.length) {
-                await db.query(
-                    `INSERT INTO today_feed_publications (source_id)
-                     SELECT unnest($1::text[]) ON CONFLICT (source_id) DO NOTHING`,
-                    [candidateIds],
-                );
-            }
-            // Default withdrawn flags survive other readers' GETs; inside the page a restored row is in items,
-            // outside the page it keeps arriving in restored at its original timestamp until every reader has it.
-            const rrows = await db.many(RESTORED_SQL, [nowIso, untilIso]);
-            // The final withdrawal pass runs after all item/restoration reads, so an event made private, cancelled,
-            // deleted or rescheduled beyond the window during this read is named in withdrawn and filtered out of
-            // both lists; still-public aging history stays.
-            await db.query(MARK_WITHDRAWN_SQL, [untilIso]);
-            const wrows = await db.many(WITHDRAWN_SQL, [untilIso]);
-            const withdrawn = (Array.isArray(wrows) ? wrows : [])
-                .filter((r) => r && typeof r === 'object' && r.source_id != null)
-                .map((r) => {
-                    const permanent = includeTerminal
-                        && (r.permanent === true || r.permanent === 1 || r.permanent === '1' || r.permanent === 't' || r.permanent === 'true');
-                    return { id: String(r.source_id), type: 'event', ...(permanent ? { permanent: true } : {}) };
-                })
-                .filter((r) => ID_RE.test(r.id))
-                .sort((a, b) => a.id.localeCompare(b.id));
+            const snapshot = await db.maybe(SNAPSHOT_SQL, [nowIso, untilIso, asked]);
+            if (!snapshot) throw new Error('public feed snapshot missing');
+            const withdrawn = (Array.isArray(snapshot?.withdrawn) ? snapshot.withdrawn : [])
+                .filter((id) => typeof id === 'string' && ID_RE.test(id))
+                .sort((a, b) => a.localeCompare(b))
+                .map((id) => ({ id, type: 'event' }));
             const wkeys = new Set(withdrawn.map((r) => r.id));
-            // Withdrawal wins over the page/restored lists before serialization and ETag.
-            const items = page.filter((it) => !wkeys.has(it.id));
+            const items = feedItems(snapshot?.items, { now: at }).filter((it) => !wkeys.has(it.id));
             const served = new Set(items.map((it) => it.id));
-            const restored = feedItems(rrows, { now: at })
+            const restored = feedItems(snapshot?.restored, { now: at })
                 .filter((it) => !served.has(it.id) && !wkeys.has(it.id));
+            if (witness) {
+                if (wkeys.size) await db.query(MARK_WITHDRAWN_SQL, [[...wkeys]]);
+                // Record only cards selected for the public response, never preliminary
+                // candidates or HEAD metadata. Previously verified restorations stay durable.
+                await recordServed(db, [...served]);
+            }
             return { items, withdrawn, restored: sortItems(restored) };
         });
     }
 
-    async function isReconcileService(req) {
-        const header = String((req.headers && req.headers.authorization) || '');
-        if (!header.startsWith('Bearer ') || !principal || typeof principal.resolve !== 'function') return false;
-        const token = header.slice(7).trim();
-        const payload = decodePayload(token);
-        if (!payload || typeof payload.sub !== 'string' || !payload.sub.startsWith('svc:')) return false;
-        let resolved;
-        try { resolved = await principal.resolve(req); } catch { return false; }
-        if (!resolved || resolved.error || !resolved.principal || resolved.principal.kind !== 'app') return false;
-        const p = resolved.principal;
-        if (!String(p.requester || '').startsWith('service:')) return false;
-        const caps = Array.isArray(p.claims && p.claims.cap) ? p.claims.cap : String((p.claims && p.claims.cap) || '').split(/[\s,]+/);
-        return caps.includes(FEED_RECONCILE_CAP);
-    }
-
     async function handler(req, res) {
-        res.set({ 'Access-Control-Allow-Origin': '*', 'Content-Type': 'application/json; charset=utf-8', 'X-Content-Type-Options': 'nosniff', Vary: 'Authorization' });
+        res.set({ 'Access-Control-Allow-Origin': '*', 'Content-Type': 'application/json; charset=utf-8', 'X-Content-Type-Options': 'nosniff' });
         const limit = clampLimit(req.query && req.query.limit);
-        const serviceReconcile = await isReconcileService(req);
         let out;
         try {
-            out = await serve({ limit, includeTerminal: serviceReconcile });
+            const wildcardNotModified = String((req.get && req.get('if-none-match')) || '').trim() === '*' && req.fresh;
+            out = await serve({ limit, witness: req.method !== 'HEAD' && !wildcardNotModified });
         } catch (err) {
             if (log && log.warn) log.warn(`[feed-source] ${SITE}: ${err && err.message}`);
             res.set('Cache-Control', 'no-store');
@@ -279,7 +239,7 @@ function createTodayFeed({ s, log = console, now, principal = null } = {}) {
             const id = String(w.id);
             if (wseen.has(id)) continue;
             wseen.add(id);
-            withdrawn.push({ id, type: 'event', ...(serviceReconcile && w.permanent === true ? { permanent: true } : {}) });
+            withdrawn.push({ id, type: 'event' });
         }
         withdrawn.sort((a, b) => a.type.localeCompare(b.type) || a.id.localeCompare(b.id));
         const seen = new Set();
@@ -309,10 +269,7 @@ function createTodayFeed({ s, log = console, now, principal = null } = {}) {
         sortItems(restored);
         const body = JSON.stringify({ site: SITE, site_name: SITE_NAME, items, withdrawn, restored });
         const tag = `"${crypto.createHash('sha1').update(body).digest('base64url').slice(0, 27)}"`;
-        res.set({
-            'Cache-Control': serviceReconcile ? 'private, no-store' : 'public, max-age=60',
-            ETag: tag,
-        });
+        res.set({ 'Cache-Control': 'public, max-age=60', ETag: tag });
         const inm = String((req.get && req.get('if-none-match')) || '').replace(/^W\//, '');
         if (inm && inm === tag) return res.status(304).end();
         return res.status(200).send(`${body.slice(0, -1)},"generated_at":"${new Date(clockMs()).toISOString()}"}`);
@@ -322,6 +279,6 @@ function createTodayFeed({ s, log = console, now, principal = null } = {}) {
 }
 
 module.exports = {
-    createTodayFeed, feedItems, recordServed, cleanText, whenLabel, clampLimit, FEED_RECONCILE_CAP,
+    createTodayFeed, feedItems, recordServed, cleanText, whenLabel, clampLimit,
     SITE, SITE_NAME, ORIGIN, FEED_PATH, PATH, MAX_LIMIT, WINDOW_DAYS, TITLE_MAX, DESCRIPTION_MAX,
 };

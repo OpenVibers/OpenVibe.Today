@@ -195,7 +195,7 @@ async function createApp(opts = {}) {
     // The public feed source (plan 10c feed coverage v2): Today's newest upcoming public events for
     // OpenVibe.Network's shared site-feeds poller, through openvibe-shared/feed-source. Public, CORS *, cached
     // 60 s, ETag/304; mounted before the API rate limiter and createApi so it needs no session.
-    app.get(FEED_PATH, createTodayFeed({ s, log, principal }).handler);
+    app.get(FEED_PATH, createTodayFeed({ s, log }).handler);
 
     // ── API ─────────────────────────────────────────────────
     app.use('/api/v1', rateLimit({ windowMs: 60_000, limit: Number(process.env.TODAY_API_RATE_LIMIT_PER_MIN) || 240, standardHeaders: true, legacyHeaders: false, handler: (req, res) => contracts.http.sendProblem(res, 429, 'rate_limited', { detail: 'too many requests from this address; retry shortly', ctx: req.ov }) }));

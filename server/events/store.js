@@ -81,14 +81,41 @@ function createEventsStore({ s, log = console }) {
         return await db.maybe('SELECT * FROM today_events WHERE id = $1', [id]);
     }
 
-    async function byIdForViewer(id, subject, { service = false } = {}) {
+    async function byIdForViewer(id, subject) {
         const row = await byId(id);
         if (!row) return null;
-        if (!service && row.visibility === 'followers' && row.owner_subject !== subject) return null;
+        if (row.visibility === 'followers' && row.owner_subject !== subject) return null;
         return row;
     }
 
-    async function listPublic({ channel = null, from, to, limit = 50, kinds = null, exceptKinds = null } = {}) {
+    /** Service-only reconciliation of an ID Network already holds. No reason is guessed for an unknown row. */
+    async function forFeedReconciliation(id) {
+        const row = await db.maybe(`SELECT e.id, e.visibility, e.status, e.updated_at,
+                 CASE WHEN e.visibility = 'public' AND e.status <> 'cancelled' THEN to_jsonb(e) END AS public_event,
+                 p.publicly_served AS feed_publication_proof
+            FROM (SELECT $1::text AS id) requested
+            LEFT JOIN today_events e ON e.id = requested.id
+            LEFT JOIN today_feed_publications p ON p.source_id = requested.id`, [id]);
+        if (!row?.id) {
+            // A recorded public ID that no longer exists was removed; this is an observation time,
+            // not a claim about when or why it was erased. A legacy miss without proof stays 404.
+            return row?.feed_publication_proof === true ? { id, status: 'removed', at: nowIso() } : null;
+        }
+        if (row.public_event) {
+            // PostgreSQL JSON serializes timestamptz differently from typed row columns.
+            // Restore the ordinary event wire's dates before handing it to wire().
+            const event = row.public_event;
+            for (const key of ['starts_at', 'ends_at', 'created_at', 'updated_at']) {
+                if (event[key] != null) event[key] = new Date(event[key]);
+            }
+            return { event };
+        }
+        if (row.feed_publication_proof !== true) return null;
+        return { id, status: row.status === 'cancelled' ? 'removed' : 'hidden',
+            at: new Date(row.updated_at).toISOString() };
+    }
+
+    async function listPublic({ channel = null, from, to, limit = 50, kinds = null, exceptKinds = null, witness = false } = {}) {
         const args = [from, to, Math.min(200, Math.max(1, Number(limit) || 50))];
         // A stream that is live now stays on the public list however long ago it started; everything else is
         // bounded by the window.
@@ -96,10 +123,17 @@ function createEventsStore({ s, log = console }) {
         if (channel) { args.push(channel); where += ` AND LOWER(channel) = LOWER($${args.length})`; }
         if (Array.isArray(kinds) && kinds.length) { args.push(kinds); where += ` AND kind = ANY($${args.length}::text[])`; }
         if (Array.isArray(exceptKinds) && exceptKinds.length) { args.push(exceptKinds); where += ` AND kind <> ALL($${args.length}::text[])`; }
-        const rows = await db.many(
-            `SELECT * FROM today_events WHERE ${where} ORDER BY starts_at ASC, id ASC LIMIT $3`,
-            args,
-        );
+        const pageSql = `SELECT * FROM today_events WHERE ${where} ORDER BY starts_at ASC, id ASC LIMIT $3`;
+        // The legacy public feed must not await a second receipt write after reading the
+        // page. Publish proof for precisely the rows in this same authoritative snapshot.
+        const rows = await db.many(witness ? `WITH public_page AS MATERIALIZED (${pageSql}),
+            witnessed AS (
+                INSERT INTO today_feed_publications (source_id, publicly_served)
+                SELECT id, true FROM public_page WHERE id ~ '^[A-Za-z0-9._:~-]{1,160}$'
+                ON CONFLICT (source_id) DO UPDATE SET publicly_served = true, withdrawn = false
+                WHERE NOT today_feed_publications.publicly_served
+            )
+            SELECT * FROM public_page ORDER BY starts_at ASC, id ASC` : pageSql, args);
         return rows.map(wire);
     }
 
@@ -295,7 +329,7 @@ function createEventsStore({ s, log = console }) {
     }
 
     return {
-        wire, payloadOf, byId, byIdForViewer, listPublic, listChannel,
+        wire, payloadOf, byId, byIdForViewer, forFeedReconciliation, listPublic, listChannel,
         countScheduledFuture, create, patch, cancel,
         remind, unremind, listReminders, dueReminders, claimReminder, releaseReminder,
         MAX_FUTURE,

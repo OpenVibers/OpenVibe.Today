@@ -30,16 +30,6 @@ const iso = (ms) => new Date(ms).toISOString();
         async function feed(limit = 50, headers = {}) {
             return await t.get(`/api/v1/feed/public?limit=${limit}`, { headers });
         }
-        function serviceToken(cap = 'today.feed.reconcile', sub = 'svc:network') {
-            const n = Math.floor(Date.now() / 1000);
-            return t.network.signJwt({
-                iss: t.network.issuer(), sub, actor_type: sub.startsWith('svc:') ? 'service' : 'app', aud: ['openvibe.today'],
-                cap: [cap], iat: n, exp: n + 300, jti: `tok_${Math.random().toString(36).slice(2)}`,
-            });
-        }
-        async function serviceFeed(limit = 50, headers = {}) {
-            return await t.get(`/api/v1/feed/public?limit=${limit}`, { headers: { ...headers, authorization: `Bearer ${serviceToken()}` } });
-        }
         async function reset() {
             await db.exec('DELETE FROM today_feed_publications');
             await db.exec('DELETE FROM today_events');
@@ -93,45 +83,14 @@ const iso = (ms) => new Date(ms).toISOString();
             assert.strictEqual((await feed(50, { 'If-None-Match': emptyEtag })).status, 304);
             assert.deepStrictEqual((await feed(50)).json().withdrawn, [
                 { id: 'tev_FEEDWNEW000000001', type: 'event' }, { id: 'tev_FEEDWOLD000000001', type: 'event' },
-            ], 'anonymous withdrawals never carry terminal cancellation status');
-            // Only an authenticated first-party reconciler sees terminal status, with a private response and ETag.
-            const svc = await serviceFeed(50);
-            assert.strictEqual(svc.status, 200, svc.text);
-            assert.deepStrictEqual(svc.json().withdrawn, [
-                { id: 'tev_FEEDWNEW000000001', type: 'event', permanent: true }, { id: 'tev_FEEDWOLD000000001', type: 'event', permanent: true },
             ]);
-            assert.strictEqual(svc.headers.get('cache-control'), 'private, no-store');
-            assert.notStrictEqual(svc.headers.get('etag'), emptyEtag, 'service terminal receipt has its own ETag');
-            const wrongCap = await feed(50, { headers: { authorization: `Bearer ${serviceToken('today.reminder.write')}` } });
-            assert.deepStrictEqual(wrongCap.json().withdrawn, [
-                { id: 'tev_FEEDWNEW000000001', type: 'event' }, { id: 'tev_FEEDWOLD000000001', type: 'event' },
-            ], 'a service without the reconcile capability gets the anonymous shape');
-            const appTok = await feed(50, { headers: { authorization: `Bearer ${serviceToken('today.feed.reconcile', 'app:01J8Z3Q4R5S6T7V8W9X0Y1Z2A1')}` } });
-            assert.ok(appTok.json().withdrawn.every((w) => w.permanent === undefined), 'an app token never receives terminal status');
-            assert.deepStrictEqual((await feed(50)).json().withdrawn, [
-                { id: 'tev_FEEDWNEW000000001', type: 'event' }, { id: 'tev_FEEDWOLD000000001', type: 'event' },
-            ], 'an anonymous poll after the service poll still has no terminal status and keeps the public ETag');
-            assert.strictEqual((await feed(50, { 'If-None-Match': emptyEtag })).status, 304);
 
-            // Deleted event also withdraws (last item / missing row): anonymous sees only the withdrawal id.
+            // Deleted event also withdraws (last item / missing row).
             await db.exec('DELETE FROM today_events WHERE id = $1', ['tev_FEEDWNEW000000001']);
             r = await feed(50);
             assert.deepStrictEqual(r.json().withdrawn, [
                 { id: 'tev_FEEDWNEW000000001', type: 'event' }, { id: 'tev_FEEDWOLD000000001', type: 'event' },
             ]);
-            assert.ok(!r.text.includes('permanent'), 'erasure/cancellation status is absent from the public response');
-            const deletedSvc = await serviceFeed(50);
-            assert.deepStrictEqual(deletedSvc.json().withdrawn, [
-                { id: 'tev_FEEDWNEW000000001', type: 'event', permanent: true }, { id: 'tev_FEEDWOLD000000001', type: 'event', permanent: true },
-            ], 'erased and cancelled receipts are permanent only for the service');
-            // The service-only by-ID view distinguishes a followers-only cancelled event from an anonymous 404.
-            await db.exec("UPDATE today_events SET visibility = 'followers', status = 'cancelled' WHERE id = $1", ['tev_FEEDWOLD000000001']);
-            const hiddenAnon = await t.get('/api/v1/events/tev_FEEDWOLD000000001');
-            assert.strictEqual(hiddenAnon.status, 404, 'anonymous readers cannot see followers-only cancelled events');
-            const hiddenSvc = await t.get('/api/v1/events/tev_FEEDWOLD000000001', { headers: { authorization: `Bearer ${serviceToken()}` } });
-            assert.strictEqual(hiddenSvc.status, 200, hiddenSvc.text);
-            assert.strictEqual(hiddenSvc.json().visibility, 'followers');
-            assert.strictEqual(hiddenSvc.json().status, 'cancelled');
 
             // Aging: make both events public again, then let the old one start. Starting a still-public event is
             // history, not a withdrawal, and the empty feed after all start also withdraws nothing.
@@ -261,32 +220,27 @@ const iso = (ms) => new Date(ms).toISOString();
             assert.strictEqual(Number(row.withdrawn), 0);
         });
 
-        await check('a first-read event that becomes private during the read is withdrawn, not left in items', async () => {
+        await check('a never-served candidate withdrawn before the authoritative snapshot has no receipt', async () => {
             await reset();
-            clock = Date.parse('2026-12-20T12:00:00Z');
-            const raceId = 'tev_FEEDWR00000000001';
-            await seed({ id: raceId, title: 'Race secret event', description: 'Race secret description', startsAt: clock + 5 * H, createdAt: clock - H });
-            const origQuery = db.query;
+            const id = 'tev_FEEDWR00000000001';
+            await seed({ id, title: 'Candidate fixture', startsAt: clock + 5 * H, createdAt: clock - H });
+            const orig = db.maybe;
             let fired = false;
-            db.query = async function patchedQuery(sql, params) {
-                if (!fired && typeof sql === 'string' && sql.includes('INSERT INTO today_feed_publications')) {
+            db.maybe = async function (sql, params) {
+                if (!fired && sql.includes('WITH upcoming AS')) {
                     fired = true;
-                    await origQuery.call(db, "UPDATE today_events SET visibility = 'followers' WHERE id = $1", [raceId]);
+                    await db.exec("UPDATE today_events SET visibility = 'followers' WHERE id = $1", [id]);
                 }
-                return await origQuery.call(db, sql, params);
+                return await orig.call(db, sql, params);
             };
             try {
                 const r = await feed(50);
-                assert.strictEqual(fired, true, 'the read hook ran on the first-read insert');
-                assert.strictEqual(r.status, 200, r.text);
-                assert.deepStrictEqual(r.json().items, [], 'first-read event made private during the read is not served');
-                assert.deepStrictEqual(r.json().withdrawn, [{ id: raceId, type: 'event' }]);
-                assert.ok(!r.text.includes('Race secret event') && !r.text.includes('Race secret description'));
-                const row = await db.prepare('SELECT withdrawn FROM today_feed_publications WHERE source_id = ?').get(raceId);
-                assert.strictEqual(Number(row.withdrawn), 1);
-            } finally {
-                db.query = origQuery;
-            }
+                assert.strictEqual(fired, true);
+                assert.strictEqual(r.status, 200);
+                assert.deepStrictEqual([r.json().items, r.json().withdrawn, r.json().restored], [[], [], []]);
+                assert.ok(!r.text.includes(id));
+                assert.strictEqual(await db.maybe('SELECT source_id FROM today_feed_publications WHERE source_id = $1', [id]), null);
+            } finally { db.maybe = orig; }
         });
 
         await check('withdrawal wins over items and restored before serialization and ETag', async () => {
@@ -297,12 +251,7 @@ const iso = (ms) => new Date(ms).toISOString();
             const fakeDb = {
                 tx: async (fn) => await fn(),
                 query: async () => ({ rowCount: 0 }),
-                many: async (sql) => {
-                    if (sql.includes('SELECT p.source_id')) return [{ source_id: row.id }];
-                    if (sql.includes('JOIN today_feed_publications') && sql.includes('JOIN today_events')) return [row];
-                    if (sql.includes('FROM today_events') && sql.includes('LIMIT $3')) return [row];
-                    return [];
-                },
+                maybe: async () => ({ items: [row], withdrawn: [row.id], restored: [row] }),
             };
             const todayFeed = createTodayFeed({ s: { db: fakeDb, now: () => clock }, now: () => clock, log: { warn() {} } });
             const out = await todayFeed.serve({ limit: 50 });
@@ -326,87 +275,38 @@ const iso = (ms) => new Date(ms).toISOString();
             assert.ok(!fakeRes.body.includes('Race secret description'), 'withdrawn text never reaches the serialized cached response');
         });
 
-        await check('pre-upgrade backfill proves public exposure: never-public rows stay private, previously-public ones reconcile', async () => {
+        await check('the first upgrade poll keeps unproven history out, then tracks the actual last public card across empty and 304', async () => {
             await reset();
-            // Keep the seeded rows near the database clock so migration 0007's now() window sees the same edges.
-            clock = Date.now();
+            clock = Date.parse('2026-12-20T12:00:00Z');
             const preFollow = 'tev_FEEDPRE0000000001';
             const preCancel = 'tev_FEEDPRE0000000002';
             const preAging = 'tev_FEEDPRE0000000003';
-            const preFar = 'tev_FEEDPRE0000000004';
-            const prePublic = 'tev_FEEDPRE0000000005';
-            // Simulate the pre-upgrade state and run migration 0007 over those rows: only the public upcoming row
-            // has proof of public service; followers-only, cancelled, started and beyond-window rows get no receipt.
-            await seed({ id: preFollow, title: 'Pre followers secret', startsAt: clock + 5 * H, createdAt: clock - 4 * H, visibility: 'followers' });
-            await seed({ id: preCancel, title: 'Pre cancelled secret', startsAt: clock + 6 * H, createdAt: clock - 3 * H, status: 'cancelled' });
+            const upcomingNew = 'tev_FEEDPRE0000000004';
+            await seed({ id: preFollow, title: 'Unproven hidden fixture', startsAt: clock + 5 * H, createdAt: clock - 4 * H, visibility: 'followers' });
+            await seed({ id: preCancel, title: 'Unproven cancelled fixture', startsAt: clock + 6 * H, createdAt: clock - 3 * H, status: 'cancelled' });
             await seed({ id: preAging, title: 'Public aging history', startsAt: clock - H, createdAt: clock - 2 * H });
-            await seed({ id: preFar, title: 'Far future pre-upgrade', startsAt: clock + 61 * 24 * H, createdAt: clock - H });
-            await seed({ id: prePublic, title: 'Pre public upcoming', startsAt: clock + 10 * H, createdAt: clock - H });
-            assert.strictEqual(Number(await db.prepare('SELECT count(*)::int AS n FROM today_feed_publications').get().then((r) => r.n)), 0);
-            const fs = require('fs');
-            const path = require('path');
-            const migrationSql = fs.readFileSync(path.join(__dirname, '..', 'migrations', '0007_feed_publications_backfill.sql'), 'utf8');
-            await db.exec(migrationSql);
-            const seeded = (await db.prepare('SELECT source_id, withdrawn FROM today_feed_publications ORDER BY source_id').all());
-            assert.deepStrictEqual(seeded.map((x) => [x.source_id, Number(x.withdrawn)]), [[prePublic, 0]],
-                'migration seeds only the public upcoming event');
-
-            // The private/far rows are never disclosed anonymously; the public row is served and tracked.
+            await seed({ id: upcomingNew, title: 'Upcoming new', startsAt: clock + 10 * H, createdAt: clock - H });
+            // Replay the original upgrade bootstrap on this inert fixture. It intentionally
+            // grants no proof under the additive migration, even for eligible rows.
+            const sql = require('node:fs').readFileSync(require('node:path').join(__dirname, '../migrations/0007_feed_publications_backfill.sql'), 'utf8');
+            await db.exec(sql);
+            const candidates = await db.many('SELECT publicly_served FROM today_feed_publications ORDER BY source_id');
+            assert.deepStrictEqual(candidates, Array.from({length:4}, () => ({publicly_served:false})));
             let r = await feed(1);
             assert.strictEqual(r.status, 200, r.text);
-            assert.deepStrictEqual(r.json().items.map((i) => i.id), [prePublic]);
-            assert.deepStrictEqual(r.json().withdrawn, [], 'never-public pre-upgrade ids are not disclosed');
-            assert.deepStrictEqual(r.json().restored, []);
-            assert.ok(!r.text.includes(preFollow) && !r.text.includes(preCancel) && !r.text.includes(preFar));
-            const boundedEtag = r.headers.get('etag');
-            assert.strictEqual((await feed(1, { 'If-None-Match': boundedEtag })).status, 304);
-            const receipts = await db.prepare('SELECT source_id, withdrawn FROM today_feed_publications ORDER BY source_id').all();
-            assert.deepStrictEqual(receipts.map((x) => x.source_id), [prePublic]);
-            assert.strictEqual(Number(receipts[0].withdrawn), 0);
+            assert.deepStrictEqual(r.json().items.map((i) => i.id), [upcomingNew]);
+            assert.deepStrictEqual(r.json().withdrawn, []);
+            assert.ok(!r.text.includes(preFollow) && !r.text.includes(preCancel) && !r.text.includes(preAging));
+            assert.strictEqual((await feed(1, { 'If-None-Match': r.headers.get('etag') })).status, 304);
+            const receipts = await db.prepare('SELECT source_id, publicly_served FROM today_feed_publications ORDER BY source_id').all();
+            assert.deepStrictEqual(receipts.filter((r) => r.publicly_served), [{ source_id: upcomingNew, publicly_served: true }]);
 
-            // Make the public event followers-only: the empty feed names it once as a reversible withdrawal.
-            await db.exec("UPDATE today_events SET visibility = 'followers' WHERE id = $1", [prePublic]);
+            await db.exec("UPDATE today_events SET visibility = 'followers' WHERE id = $1", [upcomingNew]);
             r = await feed(1);
             assert.strictEqual(r.status, 200, r.text);
             assert.deepStrictEqual(r.json().items, []);
-            assert.deepStrictEqual(r.json().withdrawn, [{ id: prePublic, type: 'event' }]);
-            assert.ok(!r.json().withdrawn.some((w) => w.id === preAging), 'started public history is not withdrawn in the empty feed');
-            const emptyEtag = r.headers.get('etag');
-            assert.strictEqual((await feed(1, { 'If-None-Match': emptyEtag })).status, 304);
-            assert.deepStrictEqual((await feed(1)).json().withdrawn, [{ id: prePublic, type: 'event' }]);
-            // preFollow/preCancel became followers/cancelled before any read and stay untracked even after service reads.
-            assert.deepStrictEqual((await serviceFeed(1)).json().withdrawn, [{ id: prePublic, type: 'event' }]);
-        });
-
-        await check('a never-served beyond-window public event cannot bypass the page limit as a restore when it enters the window', async () => {
-            await reset();
-            clock = Date.parse('2026-12-20T12:00:00Z');
-            const far = 'tev_FEEDFAR0000000001';
-            const later = 'tev_FEEDNEW0000000001';
-            await seed({ id: later, title: 'Newer event', startsAt: clock + 10 * 24 * H, createdAt: clock - H });
-            await seed({ id: far, title: 'Far public event', startsAt: clock + 61 * 24 * H, createdAt: clock - 2 * H });
-            // First poll: the far event is outside the 60-day window and gets no receipt.
-            let r = await feed(50);
-            assert.strictEqual(r.status, 200, r.text);
-            assert.deepStrictEqual(r.json().items.map((i) => i.id), [later]);
-            assert.deepStrictEqual(r.json().withdrawn, [], 'never-served far public row is not falsely withdrawn');
-            assert.deepStrictEqual((await db.prepare('SELECT source_id FROM today_feed_publications ORDER BY source_id').all()).map((x) => x.source_id), [later]);
-            // It enters the 60-day window later, still never listed on a bounded page: it must not appear in restored.
-            clock = Date.parse('2026-12-22T12:00:00Z');
-            assert.ok(clock + 59 * 24 * H > Date.parse('2026-12-20T12:00:00Z') + 61 * 24 * H - 2 * 24 * H);
-            r = await feed(1);
-            assert.strictEqual(r.status, 200, r.text);
-            assert.deepStrictEqual(r.json().items.map((i) => i.id), [later]);
-            assert.deepStrictEqual(r.json().restored, [], 'a never-served event entering the window is not restored outside the page limit');
-            assert.deepStrictEqual(r.json().withdrawn, []);
-            assert.deepStrictEqual((await db.prepare('SELECT source_id FROM today_feed_publications ORDER BY source_id').all()).map((x) => x.source_id), [later]);
-            // Once it reaches the bounded page it is served normally and tracked, and only then can withdraw/restore.
-            r = await feed(50);
-            assert.deepStrictEqual(r.json().items.map((i) => i.id), [later, far]);
-            await db.exec("UPDATE today_events SET visibility = 'followers' WHERE id = $1", [far]);
-            r = await feed(1);
-            assert.deepStrictEqual(r.json().withdrawn, [{ id: far, type: 'event' }]);
-            assert.deepStrictEqual(r.json().restored, []);
+            assert.deepStrictEqual(r.json().withdrawn, [{ id: upcomingNew, type: 'event' }]);
+            assert.strictEqual((await feed(1, { 'If-None-Match': r.headers.get('etag') })).status, 304);
         });
 
         await check('a public reschedule beyond 60 days retires the stale card and returning in-window restores the original position', async () => {
