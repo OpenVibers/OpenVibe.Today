@@ -121,20 +121,22 @@ const IDS = {
             }
         });
 
-        await check('items expose no owner, reminder, ICS, feed-token, actor or internal fields', async () => {
+        await check('items expose only public event attribution (actor subject) and no reminder, ICS, feed-token or internal fields', async () => {
             const r = await t.get('/api/v1/feed/public');
             assert.strictEqual(r.status, 200, r.text);
             const body = r.json();
-            assert.deepStrictEqual(Object.keys(body).sort(), ['generated_at', 'items', 'site', 'site_name']);
+            assert.deepStrictEqual(Object.keys(body).sort(), ['generated_at', 'items', 'restored', 'site', 'site_name', 'withdrawn']);
+            assert.deepStrictEqual(body.withdrawn, []);
+            assert.deepStrictEqual(body.restored, []);
             for (const it of body.items) {
-                assert.deepStrictEqual(Object.keys(it).sort(), ['at', 'id', 'kind', 'text', 'title', 'type', 'url']);
-                assert.strictEqual(it.actor, undefined);
+                assert.deepStrictEqual(Object.keys(it).sort(), ['actor', 'at', 'id', 'kind', 'text', 'title', 'type', 'url']);
+                assert.deepStrictEqual(it.actor, { subject: ownerSubject });
                 assert.strictEqual(it.counts, undefined);
                 assert.strictEqual(it.visibility, undefined);
                 assert.strictEqual(it.status, undefined);
                 assert.strictEqual(it.owner_subject, undefined);
             }
-            for (const hidden of [ownerSubject, feedToken, 'owner_subject', 'today_reminders', 'today_feeds']) {
+            for (const hidden of [feedToken, 'owner_subject', 'today_reminders', 'today_feeds']) {
                 assert.ok(!r.text.includes(hidden), `${hidden} is not exposed`);
             }
         });
