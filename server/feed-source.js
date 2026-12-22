@@ -18,8 +18,9 @@
  * Markup, control characters and runs of whitespace are cleaned from the text and bounded (140/220 characters);
  * malformed rows (bad id, blank title, bad or out-of-window dates, no usable at) are skipped, never fatal.
  *
- * Withdrawals and aging: every event actually served is recorded in the internal `today_feed_publications`
- * table (event id only, never content). A later response includes `withdrawn: [{ type: 'event', id }]` for each
+ * Withdrawals and aging: every event actually served in a 200 body is recorded in the internal
+ * `today_feed_publications` table (event id only, never content); HEAD and 304 answers record nothing. A later
+ * response includes `withdrawn: [{ type: 'event', id }]` for each
  * previously-served event that became followers-only, cancelled or deleted — at every position (oldest, newest,
  * last item, empty feed, beyond the page limit and across 304 refreshes). Events that merely age out because
  * they started remain public history and are never withdrawn. A previously-served event moved beyond the
@@ -165,6 +166,18 @@ async function recordServed(db, ids) {
 }
 
 /**
+ * If-None-Match against this response's ETag: "*", or any listed strong or weak (W/) validator with the same
+ * opaque tag. A superset of Express's own freshness test, so a 200 decided here is never turned into a 304.
+ */
+function validatorMatches(header, tag) {
+    const raw = String(header || '').trim();
+    if (!raw) return false;
+    if (raw === '*') return true;
+    const want = String(tag).replace(/^W\//, '');
+    return raw.split(',').some((v) => v.trim().replace(/^W\//, '') === want);
+}
+
+/**
  * Build Today's feed handler and its list({ limit }):
  *   list() → newest public upcoming events by created_at (then id), at most 1..100 rows
  *   handler → CORS *, cache 60 s, ETag/304, 503 feed.unavailable, plus explicit withdrawals and restorations
@@ -189,8 +202,12 @@ function createTodayFeed({ s, log = console, now } = {}) {
     /**
      * Current public items + explicit withdrawals + restored outside-page republished events. Read, tracking
      * and withdrawal query run in one transaction; withdrawal wins over items/restored before serialization.
+     *
+     * accept(out), when given, runs inside the same transaction before anything is recorded and returns the
+     * exact public body about to be sent as a 200 ({ itemIds, withdrawnIds }), or null when no body goes out
+     * (HEAD, 304). Proof is written only for that body, and the body is sent only after the proof commits.
      */
-    async function serve({ limit = 50, witness = true } = {}) {
+    async function serve({ limit = 50, witness = true, accept = null } = {}) {
         if (typeof db.tx !== 'function' || typeof db.query !== 'function') {
             throw new TypeError('createTodayFeed.serve: db.tx and db.query are required');
         }
@@ -210,28 +227,22 @@ function createTodayFeed({ s, log = console, now } = {}) {
             const served = new Set(items.map((it) => it.id));
             const restored = feedItems(snapshot?.restored, { now: at })
                 .filter((it) => !served.has(it.id) && !wkeys.has(it.id));
-            if (witness) {
-                if (wkeys.size) await db.query(MARK_WITHDRAWN_SQL, [[...wkeys]]);
-                // Record only cards selected for the public response, never preliminary
-                // candidates or HEAD metadata. Previously verified restorations stay durable.
-                await recordServed(db, [...served]);
+            const out = { items, withdrawn, restored: sortItems(restored) };
+            let sent = { itemIds: [...served], withdrawnIds: [...wkeys] };
+            if (typeof accept === 'function') sent = accept(out) || null;
+            if (witness && sent) {
+                const retired = (Array.isArray(sent.withdrawnIds) ? sent.withdrawnIds : []).filter((id) => wkeys.has(id));
+                if (retired.length) await db.query(MARK_WITHDRAWN_SQL, [retired]);
+                // Record only cards in the public body actually sent, never preliminary
+                // candidates, HEAD metadata or a 304. Previously verified restorations stay durable.
+                await recordServed(db, (Array.isArray(sent.itemIds) ? sent.itemIds : []).filter((id) => served.has(id)));
             }
-            return { items, withdrawn, restored: sortItems(restored) };
+            return out;
         });
     }
 
-    async function handler(req, res) {
-        res.set({ 'Access-Control-Allow-Origin': '*', 'Content-Type': 'application/json; charset=utf-8', 'X-Content-Type-Options': 'nosniff' });
-        const limit = clampLimit(req.query && req.query.limit);
-        let out;
-        try {
-            const wildcardNotModified = String((req.get && req.get('if-none-match')) || '').trim() === '*' && req.fresh;
-            out = await serve({ limit, witness: req.method !== 'HEAD' && !wildcardNotModified });
-        } catch (err) {
-            if (log && log.warn) log.warn(`[feed-source] ${SITE}: ${err && err.message}`);
-            res.set('Cache-Control', 'no-store');
-            return res.status(503).send(JSON.stringify({ error: 'The list is not available right now', code: 'feed.unavailable' }));
-        }
+    /** The public body and its ETag for one serve() result; withdrawal wins over items and restored. */
+    function render(out, limit) {
         const wseen = new Set();
         const withdrawn = [];
         for (const w of Array.isArray(out.withdrawn) ? out.withdrawn : []) {
@@ -269,16 +280,38 @@ function createTodayFeed({ s, log = console, now } = {}) {
         sortItems(restored);
         const body = JSON.stringify({ site: SITE, site_name: SITE_NAME, items, withdrawn, restored });
         const tag = `"${crypto.createHash('sha1').update(body).digest('base64url').slice(0, 27)}"`;
-        res.set({ 'Cache-Control': 'public, max-age=60', ETag: tag });
-        const inm = String((req.get && req.get('if-none-match')) || '').replace(/^W\//, '');
-        if (inm && inm === tag) return res.status(304).end();
-        return res.status(200).send(`${body.slice(0, -1)},"generated_at":"${new Date(clockMs()).toISOString()}"}`);
+        return { body, tag, itemIds: items.map((it) => it.id), withdrawnIds: withdrawn.map((w) => w.id) };
+    }
+
+    async function handler(req, res) {
+        res.set({ 'Access-Control-Allow-Origin': '*', 'Content-Type': 'application/json; charset=utf-8', 'X-Content-Type-Options': 'nosniff' });
+        const limit = clampLimit(req.query && req.query.limit);
+        const head = String(req.method || 'GET').toUpperCase() === 'HEAD';
+        const validators = (req.get && req.get('if-none-match')) || '';
+        let page = null;
+        try {
+            // A validator proves nothing about publication: HEAD hands out the same ETag with no body. Only a
+            // 200 that carries the body records proof, and only for the items inside that body.
+            await serve({ limit, witness: !head, accept: (out) => {
+                page = render(out, limit);
+                page.notModified = validatorMatches(validators, page.tag);
+                return head || page.notModified ? null : page;
+            } });
+            if (!page) throw new Error('public feed page missing');
+        } catch (err) {
+            if (log && log.warn) log.warn(`[feed-source] ${SITE}: ${err && err.message}`);
+            res.set({ 'Cache-Control': 'no-store' });
+            return res.status(503).send(JSON.stringify({ error: 'The list is not available right now', code: 'feed.unavailable' }));
+        }
+        res.set({ 'Cache-Control': 'public, max-age=60', ETag: page.tag });
+        if (page.notModified) return res.status(304).end();
+        return res.status(200).send(`${page.body.slice(0, -1)},"generated_at":"${new Date(clockMs()).toISOString()}"}`);
     }
 
     return { handler, list, serve, path: PATH };
 }
 
 module.exports = {
-    createTodayFeed, feedItems, recordServed, cleanText, whenLabel, clampLimit,
+    createTodayFeed, feedItems, recordServed, validatorMatches, cleanText, whenLabel, clampLimit,
     SITE, SITE_NAME, ORIGIN, FEED_PATH, PATH, MAX_LIMIT, WINDOW_DAYS, TITLE_MAX, DESCRIPTION_MAX,
 };

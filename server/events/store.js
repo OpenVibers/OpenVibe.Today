@@ -88,31 +88,50 @@ function createEventsStore({ s, log = console }) {
         return row;
     }
 
-    /** Service-only reconciliation of an ID Network already holds. No reason is guessed for an unknown row. */
-    async function forFeedReconciliation(id) {
-        const row = await db.maybe(`SELECT e.id, e.visibility, e.status, e.updated_at,
-                 CASE WHEN e.visibility = 'public' AND e.status <> 'cancelled' THEN to_jsonb(e) END AS public_event,
-                 p.publicly_served AS feed_publication_proof
-            FROM (SELECT $1::text AS id) requested
-            LEFT JOIN today_events e ON e.id = requested.id
-            LEFT JOIN today_feed_publications p ON p.source_id = requested.id`, [id]);
-        if (!row?.id) {
-            // A recorded public ID that no longer exists was removed; this is an observation time,
-            // not a claim about when or why it was erased. A legacy miss without proof stays 404.
-            return row?.feed_publication_proof === true ? { id, status: 'removed', at: nowIso() } : null;
-        }
-        if (row.public_event) {
-            // PostgreSQL JSON serializes timestamptz differently from typed row columns.
-            // Restore the ordinary event wire's dates before handing it to wire().
-            const event = row.public_event;
-            for (const key of ['starts_at', 'ends_at', 'created_at', 'updated_at']) {
-                if (event[key] != null) event[key] = new Date(event[key]);
+    /**
+     * Service-only reconciliation of an ID Network already holds. No reason is guessed for an unknown row.
+     *
+     * An ID is confirmed by proof of publication (publicly_served), or by a verified legacy position: a card the
+     * older Network reader made before proof existed is confirmed only when Network presents the same position
+     * (legacyAt, the card's time) that migration 0009 recorded for an event that was public at some point. A
+     * confirmed legacy position is promoted to proof so the public feed withdraws and restores it from then on. An
+     * unconfirmed ID (never public, wrong or missing position, no receipt) answers null exactly like an unknown one.
+     */
+    async function forFeedReconciliation(id, { legacyAt = null } = {}) {
+        const presented = legacyAt == null ? NaN : Date.parse(String(legacyAt));
+        return await s.tx(async () => {
+            const row = await db.maybe(`SELECT e.id, e.visibility, e.status, e.updated_at,
+                     CASE WHEN e.visibility = 'public' AND e.status <> 'cancelled' THEN to_jsonb(e) END AS public_event,
+                     p.publicly_served AS feed_publication_proof, p.legacy_at AS feed_legacy_at
+                FROM (SELECT $1::text AS id) requested
+                LEFT JOIN today_events e ON e.id = requested.id
+                LEFT JOIN today_feed_publications p ON p.source_id = requested.id`, [id]);
+            const recorded = row?.feed_legacy_at == null ? NaN : new Date(row.feed_legacy_at).getTime();
+            const legacy = row?.feed_publication_proof === false && Number.isFinite(presented)
+                && Number.isFinite(recorded) && presented === recorded;
+            if (legacy) {
+                await db.exec(`UPDATE today_feed_publications SET publicly_served = true, withdrawn = false
+                    WHERE source_id = $1 AND NOT publicly_served`, [id]);
             }
-            return { event };
-        }
-        if (row.feed_publication_proof !== true) return null;
-        return { id, status: row.status === 'cancelled' ? 'removed' : 'hidden',
-            at: new Date(row.updated_at).toISOString() };
+            const proven = row?.feed_publication_proof === true || legacy;
+            if (!row?.id) {
+                // A recorded public ID that no longer exists was removed; this is an observation time,
+                // not a claim about when or why it was erased. A miss without proof stays 404.
+                return proven ? { id, status: 'removed', at: nowIso() } : null;
+            }
+            if (row.public_event) {
+                // PostgreSQL JSON serializes timestamptz differently from typed row columns.
+                // Restore the ordinary event wire's dates before handing it to wire().
+                const event = row.public_event;
+                for (const key of ['starts_at', 'ends_at', 'created_at', 'updated_at']) {
+                    if (event[key] != null) event[key] = new Date(event[key]);
+                }
+                return { event };
+            }
+            if (!proven) return null;
+            return { id, status: row.status === 'cancelled' ? 'removed' : 'hidden',
+                at: new Date(row.updated_at).toISOString() };
+        });
     }
 
     async function listPublic({ channel = null, from, to, limit = 50, kinds = null, exceptKinds = null, witness = false } = {}) {

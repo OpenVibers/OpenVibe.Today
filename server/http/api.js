@@ -30,6 +30,10 @@ const { asyncRouter } = require('./router');
 const { sameOrigin } = require('./principal');
 const { parseTime, isIanaZone } = require('../events/validate');
 
+/** Thrown inside the legacy list's transaction to roll its publication proof back for a 304. */
+const NOT_MODIFIED = Object.freeze({ notModified: true });
+const LEGACY_AT = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,6})?(Z|[+-]\d{2}:\d{2})$/;
+
 function createApi(ctx) {
     const { config, s, principal, events, feeds, follows, agenda, brief, mine } = ctx;
     const r = asyncRouter();
@@ -112,13 +116,28 @@ function createApi(ctx) {
         const channel = typeof req.query.channel === 'string' && req.query.channel.trim() ? req.query.channel.trim().replace(/^@/, '').slice(0, 64) : null;
         const limit = req.query.limit == null || req.query.limit === '' ? 50 : Number.parseInt(req.query.limit, 10);
         if (!Number.isFinite(limit) || limit < 1) return invalid(res, 'limit', 'limit must be from 1 to 100');
-        // HEAD and If-None-Match:* can return without ever showing these event IDs.
-        // Specific validators still attest to a previously visible representation on a 304.
-        const wildcardNotModified = String(req.get('if-none-match') || '').trim() === '*' && req.fresh;
-        const witness = req.method !== 'HEAD' && !wildcardNotModified;
-        const rows = await events.listPublic({ channel, from: from.toISOString(), to: to.toISOString(), limit, witness });
+        const query = { channel, from: from.toISOString(), to: to.toISOString(), limit };
+        const page = (rows) => ({ from: query.from, to: query.to, count: rows.length, events: rows });
         res.set('Cache-Control', 'public, max-age=60');
-        return res.json({ from: from.toISOString(), to: to.toISOString(), count: rows.length, events: rows });
+        // HEAD shows no event: no proof.
+        if (req.method === 'HEAD') return res.json(page(await events.listPublic({ ...query, witness: false })));
+        // A GET records proof for exactly the rows it returns, in the same statement that reads them. Any
+        // validator (strong, weak, a list or "*", which HEAD hands out without a body) can make the answer a
+        // bodyless 304, so the decision is made inside the transaction and a 304 rolls the proof back: only an
+        // actual 200 body is evidence of publication, and it is sent only after that proof commits.
+        let payload = null;
+        try {
+            await s.tx(async () => {
+                payload = JSON.stringify(page(await events.listPublic({ ...query, witness: true })));
+                const etagFn = req.app && req.app.get('etag fn');
+                if (etagFn) res.set('ETag', etagFn(payload, 'utf8'));
+                if (req.fresh) throw NOT_MODIFIED;
+            });
+        } catch (err) {
+            if (err !== NOT_MODIFIED) throw err;
+            return res.status(304).end();
+        }
+        return res.type('json').send(payload);
     });
 
     r.get('/events/:id', async (req, res) => {
@@ -132,7 +151,11 @@ function createApi(ctx) {
             if (p.kind === 'app' && p.requester === 'service:network' && p.claims?.actor_type === 'service'
                 && p.claims.project_id == null && p.claims.person == null
                 && Array.isArray(p.claims.cap) && p.claims.cap.includes('today.feed.reconcile')) {
-                const row = await events.forFeedReconciliation(id);
+                // legacy_at: the time on Network's card (or its kept position) for an ID its older reader showed
+                // before Today recorded proof. Only an exact ISO instant is considered; anything else is ignored.
+                const legacyAt = typeof req.query.legacy_at === 'string' && LEGACY_AT.test(req.query.legacy_at)
+                    ? req.query.legacy_at : null;
+                const row = await events.forFeedReconciliation(id, { legacyAt });
                 if (!row) return absent();
                 // Internal reconciliation values are never cached or conditionally served.
                 return res.type('json').end(JSON.stringify(row.event ? events.wire(row.event) : row));
