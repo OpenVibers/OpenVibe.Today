@@ -223,10 +223,19 @@ function homeSchedule(schedules, now) {
     return `<div class="td-demo td-demo-sched"><div class="td-demo-card is-form"><span class="td-demo-k">Schedule</span><b>Nothing scheduled yet</b><small>Put your next stream on the calendar; followers see it in their bell.</small><a class="td-demo-btn" href="/schedule">Schedule a stream</a></div></div>`;
 }
 
+/**
+ * Live now and still to come only (12-16, UI note #1491: Coming up listed two streams marked Ended and counted them):
+ * a finished or cancelled stream is history, on its channel's page. A plain event keeps status "scheduled" after it
+ * ends, so its own end time also takes it off (plan card 35: an ended entry still appeared under Coming up).
+ */
+function stillOn(e, now = Date.now()) {
+    if (!e || ['done', 'ended', 'cancelled'].includes(e.status)) return false;
+    const end = e.ends_at ? Date.parse(e.ends_at) : NaN;
+    return !(Number.isFinite(end) && end <= now);
+}
+
 function home({ upcoming: listed = [], holidays = [], agents = null, schedules = null, digest = null, now = Date.now(), signedIn = false } = {}) {
-    // Live now and still to come only (12-16, UI note #1491: Coming up listed two streams marked Ended and counted them):
-    // a finished or cancelled stream is history, on its channel's page.
-    const upcoming = listed.filter((e) => e && !['done', 'ended', 'cancelled'].includes(e.status));
+    const upcoming = listed.filter((e) => stillOn(e, now));
     const channels = new Set(upcoming.map((e) => e.channel).filter(Boolean));
     const live = upcoming.filter((e) => e.status === 'live');
     const scenes = [
@@ -556,4 +565,4 @@ function notFound() {
     return `<div class="td-wrap td-page-pad td-narrow"><div class="td-empty">${kit.icon('calendar')}<h1>Not on the calendar</h1><p>There is nothing at this address. It may have been cancelled, or it is for followers only.</p>${kit.button({ href: '/', label: 'See what is coming up', kind: 'quiet' })}</div></div>`;
 }
 
-module.exports = { remind, remindDone, week, home, channel, event, me, brief, schedule, signIn, developers, notFound, ZONES, LENGTHS, parts, dayKey };
+module.exports = { remind, remindDone, week, home, stillOn, channel, event, me, brief, schedule, signIn, developers, notFound, ZONES, LENGTHS, parts, dayKey };

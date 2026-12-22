@@ -74,7 +74,9 @@ function createPublicPageViews(ctx) {
         const now = s.now();
         const HOLIDAYS = ['holiday', 'observance'];
         const viewer = req && req.viewer && req.viewer.kind === 'user' && req.viewer.subject ? req.viewer : null;
-        const rows = await events.listPublic({ from: new Date(now - 2 * 60 * 60_000).toISOString(), to: new Date(now + 60 * DAY).toISOString(), limit: 20, exceptKinds: HOLIDAYS });
+        // The page lists and publishes as Event nodes only what is still on or to come, not what ended in the last two hours.
+        const rows = (await events.listPublic({ from: new Date(now - 2 * 60 * 60_000).toISOString(), to: new Date(now + 60 * DAY).toISOString(), limit: 20, exceptKinds: HOLIDAYS }))
+            .filter((e) => views.stillOn(e, now));
         const holidays = await events.listPublic({ from: new Date(now - DAY).toISOString(), to: new Date(now + 8 * DAY).toISOString(), limit: 200, kinds: ['holiday'] });
         // S7: the agents' own block, never mixed into the calendar rows. A signed-in reader gets their follows'
         // order and their own digest; everyone else gets the same public streams by viewers.
