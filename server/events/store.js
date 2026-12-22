@@ -134,11 +134,18 @@ function createEventsStore({ s, log = console }) {
         });
     }
 
-    async function listPublic({ channel = null, from, to, limit = 50, kinds = null, exceptKinds = null, witness = false } = {}) {
+    async function listPublic({ channel = null, from, to, limit = 50, kinds = null, exceptKinds = null, endingAfter = null, witness = false } = {}) {
         const args = [from, to, Math.min(200, Math.max(1, Number(limit) || 50))];
+        let endingIdx = 0;
+        if (endingAfter) { args.push(endingAfter); endingIdx = args.length; }
         // A stream that is live now stays on the public list however long ago it started; everything else is
-        // bounded by the window.
-        let where = "visibility = 'public' AND status <> 'cancelled' AND ((starts_at >= $1::timestamptz AND starts_at <= $2::timestamptz) OR (status = 'live' AND starts_at <= $2::timestamptz))";
+        // bounded by the window. With `endingAfter` (the upcoming feeds), whatever is over leaves in SQL before LIMIT:
+        // a stream Live reported ended (`done` keeps its scheduled ends_at, so it may have ended early or have no end)
+        // and an event whose known end has passed. A stream Live still reports `live` stays past its scheduled end.
+        let where = "visibility = 'public' AND status <> 'cancelled' AND ((starts_at >= $1::timestamptz AND starts_at <= $2::timestamptz) OR (status = 'live' AND starts_at <= $2::timestamptz)";
+        if (endingIdx) where += ` OR (ends_at IS NOT NULL AND ends_at > $${endingIdx}::timestamptz AND starts_at <= $2::timestamptz)`;
+        where += ")";
+        if (endingIdx) where += ` AND status <> 'done' AND (status = 'live' OR ends_at IS NULL OR ends_at > $${endingIdx}::timestamptz)`;
         if (channel) { args.push(channel); where += ` AND LOWER(channel) = LOWER($${args.length})`; }
         if (Array.isArray(kinds) && kinds.length) { args.push(kinds); where += ` AND kind = ANY($${args.length}::text[])`; }
         if (Array.isArray(exceptKinds) && exceptKinds.length) { args.push(exceptKinds); where += ` AND kind <> ALL($${args.length}::text[])`; }
