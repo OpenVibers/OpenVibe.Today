@@ -533,7 +533,7 @@ function developers() {
 <p class="td-lede">JSON under <code>/api/v1</code>, calendars under <code>/ics/</code>, and three topics on OpenVibe.Events. Sign in with your OpenVibe.Today session cookie, or send a Network user token as a Bearer.</p></header>
 <section><h2>Read</h2><dl class="td-eps">
 ${ep('GET', '/api/v1/events?channel=&from=&to=&limit=', 'Public events, soonest first (at most 100; cached 60 s).')}
-${ep('GET', '/api/v1/events/:id', 'One event. A cancelled one answers with <code>status: "cancelled"</code>; a followers-only one is 404 unless it is yours.')}
+${ep('GET', '/api/v1/events/:id', 'One event. Hidden and cancelled events are 404 unless they are yours.')}
 ${ep('GET', '/api/v1/me/agenda?days=14', 'Your events, reminded events and followed channels’ events (up to 60 days).')}
 ${ep('GET', '/api/v1/me/brief', 'Today’s brief: sections of cited lines.')}
 </dl></section>
