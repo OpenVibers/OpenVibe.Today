@@ -2,8 +2,13 @@
 // RSS/Atom/JSON feeds for upcoming public events (seo.feedXml), ETag and 304, head links, llms Feeds line.
 // Public events only; a long description never hides the start time/zone; events after their known end
 // leave the feed (filtered before LIMIT), ongoing/future events stay, and empty/capped feeds keep stable validators.
+// The Live lifecycle (signed live.stream.started/ended): a stream Live ended leaves at once, before LIMIT, even when it
+// finished early or has no end time; a stream still live stays past its scheduled end until Live reports it ended.
 const assert = require('assert');
+const { signDeliveryHeaders } = require('openvibe-sdk/events');
 const { boot, check, done } = require('./helpers/boot');
+
+const SECRET = `fixture_${'feedlive'.repeat(6)}`;
 
 const assertAtomRfc4287 = (xml, name, url) => {
     assert.match(xml, /^<\?xml version="1\.0" encoding="UTF-8"\?>\n<feed xmlns="http:\/\/www\.w3\.org\/2005\/Atom"/, 'Atom root');
@@ -21,14 +26,34 @@ const assertAtomRfc4287 = (xml, name, url) => {
 
 (async () => {
     let clock = Date.parse('2026-12-21T10:00:00.000Z');
-    const t = await boot({ now: () => clock });
+    const t = await boot({ now: () => clock, env: { TODAY_EVENTS_SECRET: SECRET } });
     const alice = t.network.addUser('alice');
+    const bob = t.network.addUser('bob');
+    const carol = t.network.addUser('carol');
     const at = new Date(clock + 2 * 60 * 60_000).toISOString();
     const end = new Date(clock + 3 * 60 * 60_000).toISOString();
-    const make = async (body) => {
-        const r = await t.get('/api/v1/events', { as: alice, json: { kind: 'stream', starts_at: at, ends_at: end, tz: 'UTC', ...body } });
+    const make = async (body, as = alice) => {
+        const r = await t.get('/api/v1/events', { as, json: { kind: 'stream', starts_at: at, ends_at: end, tz: 'UTC', ...body } });
         assert.strictEqual(r.status, 201, r.text);
         return r.json();
+    };
+    // A signed Live delivery, as OpenVibe.Events posts it: phase 1 started, phase 2 ended; `key` keeps event ids unique.
+    const liveSays = async (owner, stream, phase, key, startedAt) => {
+        const event = {
+            actor: { type: 'user', id: owner.subject },
+            subject: { type: 'stream', id: String(stream), revision: phase },
+            event_id: `evt_01M61F7R3WXM5T5ET9CRGNHF${key}`,
+            event_type: phase === 1 ? 'live.stream.started' : 'live.stream.ended',
+            source: 'live',
+            payload: {
+                stream_id: stream, channel: { username: owner.username || 'someone', subject: { type: 'user', id: owner.subject } }, title: 'Live', started_at: startedAt,
+                ...(phase === 2 ? { ended_at: new Date(clock).toISOString(), duration_seconds: 60 } : {}),
+            },
+        };
+        const body = JSON.stringify({ event, seq: 1 });
+        const r = await t.get('/internal/events', { method: 'POST', body, headers: { 'content-type': 'application/json', ...signDeliveryHeaders(body, SECRET, { now: clock }) } });
+        assert.strictEqual(r.status, 200, r.text);
+        return r.json().outcome;
     };
     const clearEvents = async () => { await t.ctx.s.db.exec('DELETE FROM today_events'); };
     const pub = await make({ title: 'Public Stream Night', description: 'A public event' });
@@ -169,6 +194,82 @@ const assertAtomRfc4287 = (xml, name, url) => {
             const emptyAgain = await t.get('/feed.json', { headers: { 'If-None-Match': empty.headers.get('etag') } });
             assert.strictEqual(emptyAgain.status, 304, 'an unchanged empty feed revalidates with 304');
             assert.strictEqual(emptyAgain.text, '');
+        });
+
+        await check('a stream Live ended leaves at once, early or without an end time, and ended rows do not fill the 50-item cap', async () => {
+            await clearEvents();
+            clock = Date.parse('2026-12-21T12:00:00.000Z');
+            const base = clock;
+            const startedAt = new Date(base + 60_000).toISOString();
+            // Scheduled to run three hours; Live ends it after ten minutes.
+            const early = await make({ title: 'Early Finish Stream', starts_at: startedAt, ends_at: new Date(base + 3 * 60 * 60_000).toISOString() });
+            // No end time at all.
+            const open = await make({ title: 'Open Ended Stream', starts_at: startedAt, ends_at: undefined }, bob);
+            const next = await make({ title: 'Next Event', starts_at: new Date(base + 4 * 60 * 60_000).toISOString(), ends_at: new Date(base + 5 * 60 * 60_000).toISOString() });
+            const urn = (e) => `urn:openvibe.today:event:${e.id}`;
+            const feedIds = async (headers = {}) => {
+                const r = await t.get('/feed.json', { headers });
+                return { status: r.status, etag: r.headers.get('etag'), text: r.text, ids: (JSON.parse(r.text || '{}').items || []).map((it) => it.id) };
+            };
+
+            clock = base + 60_000;
+            assert.strictEqual(await liveSays(alice, 101, 1, 'A1', startedAt), 'live');
+            assert.strictEqual(await liveSays(bob, 102, 1, 'A2', startedAt), 'live');
+            const during = await feedIds();
+            assert.deepStrictEqual(during.ids.sort(), [urn(early), urn(open), urn(next)].sort(), 'both live streams are listed');
+
+            clock = base + 10 * 60_000; // Live reports both ended, long before the scheduled end
+            assert.strictEqual(await liveSays(alice, 101, 2, 'A3', startedAt), 'done');
+            assert.strictEqual(await liveSays(bob, 102, 2, 'A4', startedAt), 'done');
+            assert.strictEqual((await t.get(`/api/v1/events/${early.id}`)).json().ends_at, new Date(base + 3 * 60 * 60_000).toISOString(), 'the scheduled end is kept');
+            const refreshed = await feedIds({ 'If-None-Match': during.etag });
+            assert.strictEqual(refreshed.status, 200, 'the old validator no longer matches once Live ended the streams');
+            assert.deepStrictEqual(refreshed.ids, [urn(next)], 'an early finish and an open-ended finish both leave the feed');
+            for (const path of ['/feed.xml', '/feed.atom']) {
+                const r = await t.get(path);
+                assert.ok(!r.text.includes('Early Finish Stream') && !r.text.includes('Open Ended Stream'), `${path}: ended streams are gone`);
+                assert.ok(r.text.includes('Next Event'), `${path}: the next event is listed`);
+            }
+
+            // Fill the rest of the cap with ended streams that start before the next event: it must still be listed.
+            for (let i = 0; i < 48; i++) {
+                await make({ title: `Ended Stream ${i}`, starts_at: new Date(base + 11 * 60_000 + i * 1000).toISOString(), ends_at: new Date(base + 3 * 60 * 60_000).toISOString() });
+            }
+            await t.ctx.s.db.exec("UPDATE today_events SET status = 'done' WHERE title LIKE 'Ended Stream %'");
+            clock = base + 20 * 60_000;
+            const capped = await feedIds();
+            assert.strictEqual(capped.status, 200, capped.text);
+            assert.strictEqual(await t.ctx.s.db.value("SELECT COUNT(*)::int AS n FROM today_events WHERE status = 'done'"), 50);
+            assert.deepStrictEqual(capped.ids, [urn(next)], 'fifty ended streams do not hide the next event');
+            assert.ok(!capped.text.includes('Ended Stream'));
+        });
+
+        await check('a stream still live stays in RSS, Atom and JSON past its scheduled end, and leaves when Live ends it', async () => {
+            await clearEvents();
+            clock = Date.parse('2026-12-21T18:00:00.000Z');
+            const base = clock;
+            const startedAt = new Date(base + 60_000).toISOString();
+            const overrun = await make({ title: 'Overrunning Stream', starts_at: startedAt, ends_at: new Date(base + 30 * 60_000).toISOString() }, carol);
+            clock = base + 60_000;
+            assert.strictEqual(await liveSays(carol, 201, 1, 'B1', startedAt), 'live');
+            const listedIn = async (path) => (await t.get(path)).text.includes(`/e/${overrun.id}`);
+
+            let lastEtag = null;
+            for (const at of [base + 30 * 60_000, base + 90 * 60_000, base + 4 * 60 * 60_000]) {
+                clock = at; // at the scheduled end, after it, and after the start has left the two-hour window
+                for (const path of ['/feed.xml', '/feed.atom', '/feed.json']) {
+                    assert.ok(await listedIn(path), `${path}: still listed at +${(at - base) / 60_000} min while live`);
+                }
+                lastEtag = (await t.get('/feed.json')).headers.get('etag');
+            }
+
+            assert.strictEqual(await liveSays(carol, 201, 2, 'B2', startedAt), 'done');
+            for (const path of ['/feed.xml', '/feed.atom', '/feed.json']) {
+                assert.ok(!(await listedIn(path)), `${path}: gone once Live reports the stream ended`);
+            }
+            const after = await t.get('/feed.json', { headers: { 'If-None-Match': lastEtag } });
+            assert.strictEqual(after.status, 200, 'a refresh with the old validator gets the new feed');
+            assert.deepStrictEqual(JSON.parse(after.text).items, []);
         });
 
         await check('head links on the public pages and llms.txt Feeds line', async () => {
