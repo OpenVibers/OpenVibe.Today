@@ -66,7 +66,10 @@ const iso = (ms) => new Date(ms).toISOString();
         // The ledger as 0006..0008 leave it at upgrade: 0007's unverified seed rows, no proof.
         await db.exec('DELETE FROM today_feed_publications');
         await db.exec(fs.readFileSync(path.join(__dirname, '../migrations/0007_feed_publications_backfill.sql'), 'utf8'));
-        await db.exec(fs.readFileSync(path.join(__dirname, '../migrations/0009_feed_legacy_positions.sql'), 'utf8'));
+        // 0009 already added legacy_at when this test database migrated; replay only its seed INSERT because the
+        // native PostgreSQL test role is DML-only (no ALTER TABLE).
+        await db.exec(fs.readFileSync(path.join(__dirname, '../migrations/0009_feed_legacy_positions.sql'), 'utf8')
+            .replace(/^ALTER TABLE[^;]*;\s*/m, ''));
         assert.deepStrictEqual(await db.many('SELECT source_id FROM today_feed_publications WHERE publicly_served'), []);
         assert.deepStrictEqual(
             (await db.many('SELECT source_id FROM today_feed_publications WHERE legacy_at IS NOT NULL ORDER BY source_id')).map((r) => r.source_id),
