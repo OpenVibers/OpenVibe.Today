@@ -225,12 +225,16 @@ function homeSchedule(schedules, now) {
 
 /**
  * Live now and still to come only (12-16, UI note #1491: Coming up listed two streams marked Ended and counted them):
- * a finished or cancelled stream is history, on its channel's page. A plain event keeps status "scheduled" after it
- * ends, so its own end time also takes it off (plan card 35: an ended entry still appeared under Coming up).
+ * a finished or cancelled stream is history, on its channel's page. A stream Live reports live stays however far it
+ * runs past its planned end or start: Live's status is authoritative (as in events.listPublic). Anything else keeps
+ * status "scheduled" after it ends, so its end time takes it off (plan card 35: an ended entry still appeared under
+ * Coming up); with no end time it ends an hour after it starts, as its ICS DTEND and JSON-LD endDate say.
  */
+const IMPLICIT_LENGTH_MS = 60 * 60_000;
 function stillOn(e, now = Date.now()) {
     if (!e || ['done', 'ended', 'cancelled'].includes(e.status)) return false;
-    const end = e.ends_at ? Date.parse(e.ends_at) : NaN;
+    if (e.status === 'live') return true;
+    const end = e.ends_at ? Date.parse(e.ends_at) : Date.parse(e.starts_at) + IMPLICIT_LENGTH_MS;
     return !(Number.isFinite(end) && end <= now);
 }
 
