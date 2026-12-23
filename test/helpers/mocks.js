@@ -5,7 +5,7 @@
  *
  *   Network   JWKS; /oauth/token (authorization_code + PKCE S256 for client `today`, refresh_token,
  *             client_credentials); /oauth/revoke; GET /api/v1/me/follows with a person's token;
- *             POST /internal/identity/resolve-batch; POST /internal/notifications/push.
+ *             POST /internal/identity/resolve-batch; POST /internal/notifications/push, /upsert and /resolve.
  *   Events    POST /api/v1/events records each envelope once (a repeated event_id is a duplicate); failEvents(n)
  *             makes the next n calls 503 so the outbox test can watch a backoff and a retry.
  *
@@ -49,6 +49,7 @@ async function startNetwork() {
     const st = {
         users: new Map(), byUsername: new Map(), codes: new Map(), refresh: new Map(),
         follows: new Map(), requests: [], tokenRequests: [], publishedEvents: [], notifications: [], eventsFail: 0,
+        keyed: new Map(), loseReplies: 0,
         down: false,
     };
     let issuer = null;
@@ -150,6 +151,28 @@ async function startNetwork() {
             return json(200, { ok: true, notification: { id: `ntf_${crypto.randomBytes(8).toString('hex')}`, ...body } });
         }
 
+        // Keyed notices as Network keeps them: one row per (recipient, key); only the first creation is a new
+        // notification (pushed to the browser), a later upsert updates it in place, resolve marks it resolved.
+        // loseReplies(n): the next n upserts are applied and then answered 504, as when the reply is lost.
+        if ((url.pathname === '/internal/notifications/upsert' || url.pathname === '/internal/notifications/resolve') && req.method === 'POST') {
+            const auth = String(req.headers.authorization || '');
+            if (!auth.startsWith('Bearer ')) return problem(json, 401, 'token.missing', 'service token required');
+            const body = JSON.parse(raw.toString('utf8') || '{}');
+            if (!/^[a-z0-9][a-z0-9:._-]{0,127}$/.test(String(body.key || ''))) return json(400, { ok: false, error: 'bad_request' });
+            const id = `${body.user_id}|today|${body.key}`;
+            const row = st.keyed.get(id);
+            if (url.pathname.endsWith('/resolve')) {
+                if (!row) return json(404, { ok: false, error: 'not_found', detail: 'no notification with that key for this recipient' });
+                Object.assign(row, { state: 'resolved', is_read: 1, expires_at: body.expires_at || row.expires_at });
+                return json(200, { ok: true, notification: row });
+            }
+            let created = false;
+            if (row) Object.assign(row, body, { state: 'active', count: row.count + 1 });
+            else { created = true; st.keyed.set(id, { ...body, service: 'today', state: 'active', count: 1 }); st.notifications.push({ ...body, service: 'today' }); }
+            if (st.loseReplies > 0) { st.loseReplies--; return json(504, { error: 'gateway timeout' }); }
+            return json(created ? 201 : 200, { ok: true, created, notification: st.keyed.get(id) });
+        }
+
         if (url.pathname === '/api/v1/events' && req.method === 'POST') {
             const auth = String(req.headers.authorization || '');
             if (!auth.startsWith('Bearer ')) return problem(json, 401, 'token.missing', 'service token required');
@@ -169,7 +192,8 @@ async function startNetwork() {
 
     return {
         url: srv.url, publicPem, privatePem, state: st, requests: st.requests, tokenRequests: st.tokenRequests,
-        publishedEvents: st.publishedEvents, notifications: st.notifications,
+        publishedEvents: st.publishedEvents, notifications: st.notifications, keyed: st.keyed,
+        loseReplies(n = 1) { st.loseReplies = n; },
         addUser, userToken, signJwt: (claims) => signJwt(claims, privatePem), issuer: () => issuer,
         issueCode(user, challenge) { const code = `code_${crypto.randomBytes(8).toString('hex')}`; st.codes.set(code, { user, challenge }); return code; },
         setFollow(user, targetSubject, active = true) {

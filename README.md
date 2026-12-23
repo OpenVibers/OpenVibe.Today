@@ -49,8 +49,9 @@ One schedule for the whole network:
 ## Does not own
 
 - **Identity, follows and notifications** — OpenVibe.Network. Today verifies its session tokens and JWKS, reads a
-  person's follows with their own token (`GET /api/v1/me/follows`, cached 60 s), and pushes reminders through
-  `/internal/notifications/push` with its own client-credentials token.
+  person's follows with their own token (`GET /api/v1/me/follows`, cached 60 s), and sends reminders as keyed
+  notices through `/internal/notifications/upsert` (one per person and event; withdrawn through `/resolve` when the
+  event is cancelled) with its own client-credentials token.
 - **The live stream and its lifecycle** — OpenVibe.Live. Today consumes `live.stream.started|ended`; it never starts or
   stops a stream.
 - **The Rundown** — OpenVibe.Live's public `/api/rundown`; Today reads it for the brief and links back to it.

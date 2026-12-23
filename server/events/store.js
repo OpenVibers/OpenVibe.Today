@@ -262,6 +262,7 @@ function createEventsStore({ s, log = console }) {
                      WHERE id = $2 RETURNING *`,
                     [nowIso(), id],
                 );
+                await recordRetractions(db, [id], nowIso());
                 await db.exec('DELETE FROM today_reminders WHERE event_id = $1', [id]);
                 await insertOutbox('today.event.cancelled', after);
                 return { ok: true, event: wire(after), already: false };
@@ -355,12 +356,41 @@ function createEventsStore({ s, log = console }) {
         await db.exec('UPDATE today_reminders SET sent_at = NULL WHERE subject = $1 AND event_id = $2', [subject, eventId]);
     }
 
+    /** Notices to withdraw, claimed at least `settleMs` ago so a send still in flight has landed first. */
+    async function dueRetractions(now = s.now(), { limit = 100, settleMs = 60_000 } = {}) {
+        return await db.many(
+            `SELECT subject, event_id FROM today_reminder_retractions WHERE noticed_at <= $1::timestamptz
+             ORDER BY noticed_at ASC, subject ASC, event_id ASC LIMIT $2`,
+            [new Date(now - settleMs).toISOString(), Math.min(500, Math.max(1, limit))],
+        );
+    }
+
+    async function retracted(subject, eventId) {
+        await db.exec('DELETE FROM today_reminder_retractions WHERE subject = $1 AND event_id = $2', [subject, eventId]);
+    }
+
     return {
         wire, payloadOf, byId, byIdForViewer, forFeedReconciliation, listPublic, listChannel,
         countScheduledFuture, create, patch, cancel,
-        remind, unremind, listReminders, dueReminders, claimReminder, releaseReminder,
+        remind, unremind, listReminders, dueReminders, claimReminder, releaseReminder, dueRetractions, retracted,
         MAX_FUTURE,
     };
 }
 
-module.exports = { createEventsStore, wire, payloadOf, StoreRefusal, MAX_FUTURE };
+/**
+ * Every reminder already sent for these events left a notice at Network: record each to be withdrawn by the reminder
+ * job. Called inside the transaction that cancels the events (by their owner here, or by an import), so a crash keeps
+ * both or neither.
+ */
+async function recordRetractions(db, eventIds, atIso) {
+    if (!eventIds.length) return;
+    await db.exec(
+        `INSERT INTO today_reminder_retractions (subject, event_id, noticed_at, created_at)
+         SELECT subject, event_id, sent_at, $2::timestamptz FROM today_reminders
+         WHERE event_id = ANY($1::text[]) AND sent_at IS NOT NULL
+         ON CONFLICT (subject, event_id) DO NOTHING`,
+        [eventIds, atIso],
+    );
+}
+
+module.exports = { createEventsStore, wire, payloadOf, StoreRefusal, MAX_FUTURE, recordRetractions };
