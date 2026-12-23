@@ -170,6 +170,12 @@ async function createApp(opts = {}) {
     // before any body parser. nginx answers 404 for /internal/.
     app.use('/internal/events', consumer.router);
 
+    // ── The offline reading worker (plan 215): only while TODAY_OFFLINE is on; scope "/" needs it at the root ──
+    if (config.offline) {
+        app.get('/today-offline-sw.js', (_req, res) => res.set('Cache-Control', 'no-cache').type('application/javascript')
+            .sendFile(path.join(PUBLIC_DIR, 'js', 'today-offline-sw.js')));
+    }
+
     // ── Static assets (content-hashed ?v= → immutable) ──────
     app.use('/shared', require('openvibe-shared/serve').handler());
     app.use(express.static(PUBLIC_DIR, {

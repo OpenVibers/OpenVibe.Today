@@ -119,3 +119,37 @@
     if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', remindForm); else remindForm();
     document.addEventListener('ov:boost:load', run);
 })();
+
+/**
+ * Offline reading (plan 215). The server says <meta name="today-offline" content="on"> only while TODAY_OFFLINE is on:
+ * then the worker is registered after the load and keeps this page too (the first one, read before it ran). Otherwise a
+ * worker left from before is unregistered and its saved pages are dropped, so turning the switch off takes it away.
+ */
+(function () {
+    'use strict';
+    var SW = '/today-offline-sw.js';
+    var CACHES = ['today-offline-pages-v1', 'today-offline-files-v1'];
+    if (!('serviceWorker' in navigator) || window.isSecureContext === false) return;
+    var meta = document.querySelector('meta[name="today-offline"]');
+    var on = !!meta && meta.getAttribute('content') === 'on';
+    var wasControlled = !!navigator.serviceWorker.controller;   // a page the worker already saw needs no second fetch
+    function ours(reg) {
+        var w = reg && (reg.active || reg.waiting || reg.installing);
+        try { return !!w && new URL(w.scriptURL).pathname === SW; } catch (e) { return false; }
+    }
+    function start() {
+        if (on) {
+            navigator.serviceWorker.register(SW, { scope: '/' }).then(function () { return navigator.serviceWorker.ready; }).then(function (reg) {
+                if (!wasControlled && ours(reg) && reg.active) reg.active.postMessage({ type: 'keep', url: location.pathname });
+            }).catch(function () { /* no worker: the pages still work online */ });
+            return;
+        }
+        navigator.serviceWorker.getRegistrations().then(function (regs) {
+            regs.forEach(function (reg) { if (ours(reg)) reg.unregister(); });
+        }).catch(function () { /* nothing to undo */ });
+        // Always, not only when a worker was found: a copy a leaving worker was still writing goes too.
+        if (window.caches) CACHES.forEach(function (n) { caches.delete(n).catch(function () {}); });
+    }
+    if (document.readyState === 'complete') start();
+    else window.addEventListener('load', start, { once: true });
+}());
