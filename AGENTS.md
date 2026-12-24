@@ -92,7 +92,9 @@ replay, reminders claimed once, the brief, the pages, imports and account export
   releases the claim for the next tick, and a cancelled event never sends. Each notice is keyed per person
   and event (`reminder:<event id>`, own reminders `mine:<id>:<time>`), so a retry is the same notice; a
   cancellation (owner, import or erasure) writes `today_reminder_retractions` in its transaction and the job
-  resolves those notices a minute after they were sent, keeping the row when Network fails.
+  resolves those notices a minute after they were sent, keeping the row when Network fails. A send that was only
+  tried (answer lost) or a reminder set again still counts (`noticed_at`), a send that lands after the cancellation
+  asks again (`gen`), and only a JSON `{ ok: true }` from Network counts as done.
 - **The event id is fixed at write time** and the outbox is retried with backoff; Events is
   idempotent on that id, so a retry/restart must not make a second event.
 - **The private feed is a bearer token:** rotate replaces it and the old URL is 404 at once; export

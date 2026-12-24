@@ -28,6 +28,12 @@ function createReminders({ config, s, events, mine = null, notifier, log = conso
                 log.warn(`[OpenVibe.Today] reminder ${row.event_id} not sent: ${stats.last_error}`);
                 await events.releaseReminder(row.subject, row.event_id).catch(() => {});
             }
+            // Cancelled or erased while the send was in flight: the notice may have landed after the withdrawal, so
+            // ask for it again (a failed ask is logged; the cancellation's own row still stands).
+            if (events.settleReminder) {
+                await events.settleReminder(row.subject, row.event_id, now)
+                    .catch((err) => log.warn(`[OpenVibe.Today] reminder ${row.event_id} not settled: ${err.message}`));
+            }
         }
         // A person's own reminders (plan L48): claimed by moving next_at on, so a repeat is never sent twice.
         let mineDue = 0;
@@ -56,7 +62,7 @@ function createReminders({ config, s, events, mine = null, notifier, log = conso
             for (const row of await events.dueRetractions(now)) {
                 try {
                     await notifier.retractReminder({ subject: row.subject, eventId: row.event_id, now });
-                    await events.retracted(row.subject, row.event_id);
+                    await events.retracted(row.subject, row.event_id, row.gen);
                     retracted++;
                     stats.retracted++;
                 } catch (err) {

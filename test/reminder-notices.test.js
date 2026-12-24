@@ -141,6 +141,100 @@ const { extraErase } = require('../server/identity/account-data');
         assert.strictEqual(rows[0][1].count, 2);
     });
 
+    await check('a lost answer, then a cancellation before the retry: the notice Network saved is still withdrawn', async () => {
+        const e = await remindedEvent('Lost then cancelled');
+        t.network.loseReplies(1);
+        assert.strictEqual((await t.ctx.reminders.runOnce()).failed, 1);
+        assert.strictEqual(notice(bob, e.id).state, 'active', 'Network saved it; only the answer was lost');
+        await cancel(e);
+        assert.strictEqual(await pending(e.id), 1, 'recorded although the claim was released');
+        assert.strictEqual((await t.ctx.reminders.runOnce({ now: later(2) })).retracted, 1);
+        assert.strictEqual(notice(bob, e.id).state, 'resolved');
+    });
+
+    await check('a reminder set again after it was sent, then cancelled: the first notice is withdrawn', async () => {
+        const e = await remindedEvent('Reminded again');
+        assert.strictEqual((await t.ctx.reminders.runOnce()).sent, 1);
+        assert.strictEqual((await t.get(`/api/v1/events/${e.id}/remind`, { as: bob, json: { minutes_before: 5 } })).status, 200);
+        await cancel(e);
+        assert.strictEqual(await pending(e.id), 1);
+        assert.strictEqual((await t.ctx.reminders.runOnce({ now: later(2) })).retracted, 1);
+        assert.strictEqual(notice(bob, e.id).state, 'resolved');
+    });
+
+    await check('a slow send that lands after the withdrawal is withdrawn again', async () => {
+        const e = await remindedEvent('Slow send');
+        let held = false;
+        const slow = createNotifier({
+            config: t.config, s: t.ctx.s, log: { warn() {} },
+            fetchImpl: async (url, o) => {
+                if (!held && String(url).endsWith('/notifications/upsert')) {
+                    held = true;
+                    // While the send waits: the owner cancels and the job (two minutes on) finds nothing to withdraw.
+                    await cancel(e);
+                    assert.strictEqual((await t.ctx.reminders.runOnce({ now: later(2) })).retracted, 1);
+                    assert.strictEqual(notice(bob, e.id), undefined);
+                }
+                return fetch(url, o);
+            },
+        });
+        const sender = createReminders({ config: t.config, s: t.ctx.s, events: t.ctx.events, notifier: slow, log: { warn() {} } });
+        assert.strictEqual((await sender.runOnce()).sent, 1);
+        assert.strictEqual(notice(bob, e.id).state, 'active', 'landed after the cancellation');
+        assert.strictEqual(await pending(e.id), 1, 'asked for again');
+        assert.strictEqual((await t.ctx.reminders.runOnce({ now: later(4) })).retracted, 1);
+        assert.strictEqual(notice(bob, e.id).state, 'resolved');
+    });
+
+    await check('a send landing while the job withdraws: the row asked for again is not forgotten', async () => {
+        const e = await remindedEvent('Lands during withdrawal');
+        let reached;
+        const atUpsert = new Promise((r) => { reached = r; });
+        let open;
+        const gate = new Promise((r) => { open = r; });
+        const slow = createNotifier({
+            config: t.config, s: t.ctx.s, log: { warn() {} },
+            fetchImpl: async (url, o) => {
+                if (String(url).endsWith('/notifications/upsert')) { reached(); await gate; }
+                return fetch(url, o);
+            },
+        });
+        const sender = createReminders({ config: t.config, s: t.ctx.s, events: t.ctx.events, notifier: slow, log: { warn() {} } });
+        const sending = sender.runOnce();
+        await atUpsert;
+        await cancel(e);
+        assert.strictEqual(await pending(e.id), 1);
+        let withdrawing = false;
+        const racing = createNotifier({
+            config: t.config, s: t.ctx.s, log: { warn() {} },
+            fetchImpl: async (url, o) => {
+                if (withdrawing || !String(url).endsWith('/notifications/resolve')) return fetch(url, o);
+                withdrawing = true;
+                const res = await fetch(url, o);  // not_found: the send has not landed yet
+                open();
+                await sending;                    // it lands now and asks for the withdrawal again
+                return res;
+            },
+        });
+        const job = createReminders({ config: t.config, s: t.ctx.s, events: t.ctx.events, notifier: racing, log: { warn() {} } });
+        await job.runOnce({ now: later(2) });
+        assert.strictEqual(notice(bob, e.id).state, 'active');
+        assert.strictEqual(await pending(e.id), 1, 'kept for the next tick');
+        assert.strictEqual((await t.ctx.reminders.runOnce({ now: later(4) })).retracted, 1);
+        assert.strictEqual(notice(bob, e.id).state, 'resolved');
+        assert.strictEqual(await pending(e.id), 0);
+    });
+
+    await check('an answer that is not Network\'s (a 200 without ok) is an error, not done', async () => {
+        const html = (path) => createNotifier({
+            config: t.config, s: t.ctx.s, log: { warn() {} },
+            fetchImpl: (url, o) => (String(url).endsWith(path) ? Promise.resolve(new Response('<html>ok</html>', { status: 200 })) : fetch(url, o)),
+        });
+        await assert.rejects(html('/notifications/resolve').retractReminder({ subject: bob.subject, eventId: 'tev_01JZZZZZZZZZZZZZZZZZZZZZZZ' }), /not a Network answer/);
+        const e = await remindedEvent('Odd answer');
+        await assert.rejects(html('/notifications/upsert').sendReminder({ subject: bob.subject, event: e }), /not a Network answer/);
+    });
+
     await t.close();
     done();
 })();

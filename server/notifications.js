@@ -71,7 +71,10 @@ function createNotifier({ config, s, fetchImpl = globalThis.fetch, log = console
         // Only Network's own "no row with that key" is an empty answer; a bare 404 (a missing route) is an error.
         if (notFound && res.status === 404 && json && json.error === 'not_found') return { not_found: true };
         if (!res.ok) throw new Error(`notification ${path.split('/').pop()} ${res.status}`);
-        return json || {};
+        // Network answers every success with { ok: true }; anything else (an empty or HTML 200 from something in
+        // between) is not proof the notice was saved or withdrawn.
+        if (!json || json.ok !== true) throw new Error(`notification ${path.split('/').pop()} ${res.status}: not a Network answer`);
+        return json;
     }
 
     function titleFor(event, now) {

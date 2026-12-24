@@ -12,6 +12,7 @@
  * then reminders other people set on those events and still-pending outbox rows for those events go too.
  */
 const { createAccountData, TOPICS } = require('openvibe-sdk/account-data');
+const { NOTICED } = require('../events/store');
 
 const TABLES = [
     { table: 'today_events', subject: 'owner_subject', value: (usr) => usr, file: 'events.json', erase: 'delete' },
@@ -35,8 +36,8 @@ const TABLES = [
 async function extraErase(t) {
     // The erased events' reminders other people were already sent leave notices at Network: withdraw those too.
     await t.exec(`INSERT INTO today_reminder_retractions (subject, event_id, noticed_at)
-                  SELECT subject, event_id, sent_at FROM today_reminders
-                  WHERE sent_at IS NOT NULL AND event_id NOT IN (SELECT id FROM today_events)
+                  SELECT subject, event_id, ${NOTICED} FROM today_reminders
+                  WHERE ${NOTICED} IS NOT NULL AND event_id NOT IN (SELECT id FROM today_events)
                   ON CONFLICT (subject, event_id) DO NOTHING`);
     await t.exec('DELETE FROM today_reminders WHERE event_id NOT IN (SELECT id FROM today_events)');
     await t.exec("DELETE FROM today_outbox WHERE payload->>'event_id' NOT IN (SELECT id FROM today_events)");

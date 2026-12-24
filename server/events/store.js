@@ -341,7 +341,7 @@ function createEventsStore({ s, log = console }) {
     /** Claim one due reminder atomically; null when another run already took it. */
     async function claimReminder(subject, eventId, now = s.now()) {
         const row = await db.maybe(
-            `UPDATE today_reminders r SET sent_at = $3::timestamptz
+            `UPDATE today_reminders r SET sent_at = $3::timestamptz, noticed_at = $3::timestamptz
              WHERE r.subject = $1 AND r.event_id = $2 AND r.sent_at IS NULL
                AND EXISTS (SELECT 1 FROM today_events e WHERE e.id = r.event_id AND e.status IN ('scheduled', 'live'))
              RETURNING r.*`,
@@ -351,46 +351,67 @@ function createEventsStore({ s, log = console }) {
         return { reminder: row, event: await byId(eventId) };
     }
 
-    /** Put a claimed reminder back when the notification could not be sent. */
+    /**
+     * Put a claimed reminder back when the notification could not be sent. noticed_at stays: Network may have saved the
+     * notice and only the answer was lost, so a cancellation before the next try must still withdraw it.
+     */
     async function releaseReminder(subject, eventId) {
         await db.exec('UPDATE today_reminders SET sent_at = NULL WHERE subject = $1 AND event_id = $2', [subject, eventId]);
+    }
+
+    /**
+     * After a send was tried (answered or not): when the event was cancelled or erased meanwhile, the notice may have
+     * landed after the cancellation recorded (or the job already withdrew) it, so ask for the withdrawal again.
+     */
+    async function settleReminder(subject, eventId, noticedAt) {
+        await db.exec(
+            `INSERT INTO today_reminder_retractions (subject, event_id, noticed_at)
+             SELECT $1, $2, $3::timestamptz
+             WHERE NOT EXISTS (SELECT 1 FROM today_events WHERE id = $2 AND status <> 'cancelled')
+             ON CONFLICT (subject, event_id) DO UPDATE SET gen = today_reminder_retractions.gen + 1`,
+            [subject, eventId, new Date(noticedAt).toISOString()],
+        );
     }
 
     /** Notices to withdraw, claimed at least `settleMs` ago so a send still in flight has landed first. */
     async function dueRetractions(now = s.now(), { limit = 100, settleMs = 60_000 } = {}) {
         return await db.many(
-            `SELECT subject, event_id FROM today_reminder_retractions WHERE noticed_at <= $1::timestamptz
+            `SELECT subject, event_id, gen FROM today_reminder_retractions WHERE noticed_at <= $1::timestamptz
              ORDER BY noticed_at ASC, subject ASC, event_id ASC LIMIT $2`,
             [new Date(now - settleMs).toISOString(), Math.min(500, Math.max(1, limit))],
         );
     }
 
-    async function retracted(subject, eventId) {
-        await db.exec('DELETE FROM today_reminder_retractions WHERE subject = $1 AND event_id = $2', [subject, eventId]);
+    /** Forget a withdrawn notice, unless it was asked for again (gen moved) while the job was withdrawing it. */
+    async function retracted(subject, eventId, gen = 0) {
+        await db.exec('DELETE FROM today_reminder_retractions WHERE subject = $1 AND event_id = $2 AND gen = $3',
+            [subject, eventId, Number(gen) || 0]);
     }
 
     return {
         wire, payloadOf, byId, byIdForViewer, forFeedReconciliation, listPublic, listChannel,
         countScheduledFuture, create, patch, cancel,
-        remind, unremind, listReminders, dueReminders, claimReminder, releaseReminder, dueRetractions, retracted,
+        remind, unremind, listReminders, dueReminders, claimReminder, releaseReminder, settleReminder, dueRetractions, retracted,
         MAX_FUTURE,
     };
 }
 
 /**
- * Every reminder already sent for these events left a notice at Network: record each to be withdrawn by the reminder
- * job. Called inside the transaction that cancels the events (by their owner here, or by an import), so a crash keeps
- * both or neither.
+ * Every reminder whose send was tried may have left a notice at Network (sent, or tried with the answer lost, or sent
+ * before the person set a new time): record each to be withdrawn by the reminder job. Called inside the transaction
+ * that cancels the events (by their owner here, or by an import), so a crash keeps both or neither. Rows from before
+ * noticed_at existed fall back to sent_at.
  */
+const NOTICED = 'GREATEST(sent_at, noticed_at)';
 async function recordRetractions(db, eventIds, atIso) {
     if (!eventIds.length) return;
     await db.exec(
         `INSERT INTO today_reminder_retractions (subject, event_id, noticed_at, created_at)
-         SELECT subject, event_id, sent_at, $2::timestamptz FROM today_reminders
-         WHERE event_id = ANY($1::text[]) AND sent_at IS NOT NULL
+         SELECT subject, event_id, ${NOTICED}, $2::timestamptz FROM today_reminders
+         WHERE event_id = ANY($1::text[]) AND ${NOTICED} IS NOT NULL
          ON CONFLICT (subject, event_id) DO NOTHING`,
         [eventIds, atIso],
     );
 }
 
-module.exports = { createEventsStore, wire, payloadOf, StoreRefusal, MAX_FUTURE, recordRetractions };
+module.exports = { createEventsStore, wire, payloadOf, StoreRefusal, MAX_FUTURE, recordRetractions, NOTICED };
