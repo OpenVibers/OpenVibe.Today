@@ -162,10 +162,11 @@ self_.addEventListener('activate', (event) => event.waitUntil(self_.clients.clai
 
 self_.addEventListener('fetch', (event) => {
     const req = event.request;
-    if (req.method !== 'GET' || req.headers.get('range')) return;
     let url;
     try { url = new URL(req.url); } catch { return; }
+    // Before the GET-only rule: a sign-out reached from another site is the confirm form's POST.
     if (url.origin === self_.location.origin && url.pathname === '/auth/logout') return event.waitUntil(dropAll().catch(() => {}));
+    if (req.method !== 'GET' || req.headers.get('range')) return;
     if (url.pathname.startsWith('/api/') || url.pathname.startsWith('/auth/')) return;
     const asPage = req.mode === 'navigate' || req.headers.get('x-ov-boost') === '1';
     if (asPage && readable(url)) return event.respondWith(page(event, req, url));

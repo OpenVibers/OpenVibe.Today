@@ -251,6 +251,19 @@ async function pageScript({ on, regs = [] }) {
             assert.strictEqual(w.caches.stores.has(FILES), false);
         });
 
+        await check('signing out with the confirm form (POST, as a sign-out link from another site ends) drops every copy too', async () => {
+            w.net.online = true;
+            assert.strictEqual((await w.request('/@alice')).status, 200);
+            await w.idle();
+            assert.ok(pages(w).has(`${t.base}/@alice`), 'a copy to drop');
+            const form = (await t.get('/auth/logout?next=%2F', { headers: { 'sec-fetch-site': 'cross-site' } })).text;
+            assert.match(form, /<form method="post" action="\/auth\/logout/, 'the sign-out reached from another site is a POST');
+            assert.strictEqual(await w.request('/auth/logout?next=%2F', { method: 'POST' }), null, 'the sign-out itself goes to the site');
+            await w.idle();
+            assert.strictEqual(w.caches.stores.has(PAGES), false, 'the copies outlived the sign-out');
+            assert.strictEqual(w.caches.stores.has(FILES), false);
+        });
+
         await check('a page still being read when the person signs out is not written afterwards', async () => {
             let push;
             const body = new ReadableStream({ start(c) { push = c; } });
