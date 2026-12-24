@@ -26,6 +26,9 @@ function load(env = process.env) {
         baseUrl,
         trustProxy: env.TRUST_PROXY != null ? Number(env.TRUST_PROXY) : 2,
         drill: env.TODAY_DRILL === '1' || env.TODAY_DRILL === 'true',
+        // Plan 215: keep the public agenda pages a reader opens on their device, to read with no connection
+        // (public/js/today-offline-sw.js). Off unless TODAY_OFFLINE is on; turning it off unregisters the worker.
+        offline: ['1', 'true', 'on'].includes(String(env.TODAY_OFFLINE || '').trim().toLowerCase()),
         limits: {
             minute: Math.max(1, int(env.TODAY_LIMITS_MINUTE, 120)),
             hour: Math.max(1, int(env.TODAY_LIMITS_HOUR, 3000)),

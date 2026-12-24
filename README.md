@@ -186,6 +186,16 @@ Public pages are `public, max-age=60` with `Vary: Cookie`; a page drawn for a si
 The pages are built on the shared room kit (`kit.css`, `room.css`, `showcase.css`, `motion.js`; Today's amber from `openvibe-shared/rooms`) in `server/views/`. `public/js/today.js` adds the reader's own time, the device's zone on the form, copy and confirm; everything works without it. `scripts/seed-dev.js` puts a few events in the local development database.
 `robots.txt`, `sitemap.xml`, `llms.txt` and `llms-full.txt` list the public pages only.
 
+### Offline reading
+
+With `TODAY_OFFLINE=on`, `public/js/today.js` registers `/today-offline-sw.js` (scope `/`). The worker keeps the public
+copy of the home (what is coming up and the week's holidays), each channel schedule and each event or holiday page a
+reader opens, with its content-hashed files, up to 60 pages. The network always goes first; only when it fails or the
+site answers 5xx does the saved copy answer, with a line that says when it was saved and a Try again link. A 404 or 410
+drops the saved copy. A page drawn for a signed-in person is private and is never kept, so `/me`, `/me/week` and the
+brief never are; signing out drops every copy. Off by default: with the switch off the route is gone, the worker keeps
+nothing more and unregisters itself, and `today.js` drops its caches.
+
 ## Run and test
 
 ```sh
