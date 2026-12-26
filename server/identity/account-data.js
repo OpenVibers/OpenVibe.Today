@@ -12,10 +12,12 @@
  * then reminders other people set on those events and still-pending outbox rows for those events go too.
  */
 const { createAccountData, TOPICS } = require('openvibe-sdk/account-data');
+const { NOTICED } = require('../events/store');
 
 const TABLES = [
     { table: 'today_events', subject: 'owner_subject', value: (usr) => usr, file: 'events.json', erase: 'delete' },
     { table: 'today_reminders', subject: 'subject', value: (usr) => usr, file: 'reminders.json', erase: 'delete' },
+    { table: 'today_reminder_retractions', subject: 'subject', value: (usr) => usr, file: 'reminder-retractions.json', erase: 'delete' },
     { table: 'today_my_reminders', subject: 'subject', value: (usr) => usr, file: 'my-reminders.json', erase: 'delete' },
     // The token itself is never exported; it is a bearer capability for the person's calendar.
     { table: 'today_feeds', subject: 'subject', value: (usr) => usr, file: 'feeds.json', columns: ['subject', 'created_at'], erase: 'delete' },
@@ -32,6 +34,11 @@ const TABLES = [
 ];
 
 async function extraErase(t) {
+    // The erased events' reminders other people were already sent leave notices at Network: withdraw those too.
+    await t.exec(`INSERT INTO today_reminder_retractions (subject, event_id, noticed_at)
+                  SELECT subject, event_id, ${NOTICED} FROM today_reminders
+                  WHERE ${NOTICED} IS NOT NULL AND event_id NOT IN (SELECT id FROM today_events)
+                  ON CONFLICT (subject, event_id) DO NOTHING`);
     await t.exec('DELETE FROM today_reminders WHERE event_id NOT IN (SELECT id FROM today_events)');
     await t.exec("DELETE FROM today_outbox WHERE payload->>'event_id' NOT IN (SELECT id FROM today_events)");
 }
