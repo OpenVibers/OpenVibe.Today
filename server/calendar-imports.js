@@ -9,8 +9,12 @@
  *   events(subject, { from, to, tz }) → { events, problems }
  *
  * An address is read at most once every half hour: the copy Today read last is kept, and a view takes a fresh
- * one only when that copy is older than half an hour. A calendar that cannot be read does not empty the week: the
- * copy that is there stays, and the address is marked with the reason.
+ * one only when the last try is older than half an hour. A try that fails counts too, so an address that does not
+ * answer is not waited on by every view. A calendar that cannot be read does not empty the week: the copy that is
+ * there stays, and the address is marked with the reason.
+ *
+ * today_calendar_import_cache.fetched_at is when Today last tried the address; today_calendar_imports.last_fetched_at
+ * is when the copy was taken. An address never read well has a cache row with an empty body while it is being tried.
  *
  * The address belongs to the person: it is never exported and it goes with the account (server/identity/
  * account-data.js).
@@ -106,7 +110,7 @@ function createCalendarImports({ s, log = console, fetchImpl = null } = {}) {
     }
 
     /**
-     * The events of the window, from the copies. An address whose copy is older than half an hour is read again
+     * The events of the window, from the copies. An address last tried more than half an hour ago is read again
      * first; the ones that cannot be read keep the copy they have.
      */
     async function events(subject, { from, to, tz = 'UTC' } = {}) {
@@ -120,18 +124,33 @@ function createCalendarImports({ s, log = console, fetchImpl = null } = {}) {
             due.push({ row, body: cached ? cached.body : null, age });
         }
         const problems = [];
+        const stamp = new Date(now).toISOString();
+        const cutoff = new Date(now - TTL_MS).toISOString();
         // The addresses that are due are read together, so one slow calendar does not hold up the others.
-        await Promise.all(due.filter((d) => d.age > TTL_MS).map(async (d) => {
+        await Promise.all(due.map(async (d) => {
+            if (d.age <= TTL_MS) {
+                // Tried less than half an hour ago and it did not work: say so again, without asking the address again.
+                if (d.row.last_error) problems.push({ id: d.row.id, name: d.row.name, message: d.row.last_error });
+                return;
+            }
             try {
+                // Take the try first: a second view at the same moment finds it taken and does not read the address too.
+                const mine = await db.maybe(
+                    "INSERT INTO today_calendar_import_cache (import_id, body, fetched_at) VALUES ($1, '', $2::timestamptz) "
+                    + 'ON CONFLICT (import_id) DO UPDATE SET fetched_at = EXCLUDED.fetched_at WHERE today_calendar_import_cache.fetched_at < $3::timestamptz '
+                    + 'RETURNING import_id',
+                    [d.row.id, stamp, cutoff],
+                );
+                if (!mine) return;
                 const res = await fetchOne(d.row.url, { timeoutMs: TIMEOUT_MS, maxBytes: MAX_BYTES });
                 await db.maybe(
                     'INSERT INTO today_calendar_import_cache (import_id, body, fetched_at) VALUES ($1, $2, $3::timestamptz) '
                     + 'ON CONFLICT (import_id) DO UPDATE SET body = EXCLUDED.body, fetched_at = EXCLUDED.fetched_at',
-                    [d.row.id, String(res.body), new Date(now).toISOString()],
+                    [d.row.id, String(res.body), stamp],
                 );
                 await db.exec(
                     'UPDATE today_calendar_imports SET last_fetched_at = $2::timestamptz, last_error = NULL, updated_at = $2::timestamptz WHERE id = $1',
-                    [d.row.id, new Date(now).toISOString()],
+                    [d.row.id, stamp],
                 );
                 d.body = String(res.body);
             } catch (err) {
@@ -139,7 +158,8 @@ function createCalendarImports({ s, log = console, fetchImpl = null } = {}) {
                 await db.exec('UPDATE today_calendar_imports SET last_error = $2, updated_at = now() WHERE id = $1', [d.row.id, message]);
                 log.warn('[OpenVibe.Today] a calendar could not be read: ' + message);
                 problems.push({ id: d.row.id, name: d.row.name, message });
-                // The copy that is there stays: a calendar that cannot be read does not empty the week.
+                // The copy that is there stays: a calendar that cannot be read does not empty the week. The try's time
+                // is already on the cache row, so the next half hour of views does not wait on this address again.
             }
         }));
         const out = [];
