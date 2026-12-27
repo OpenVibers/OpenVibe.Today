@@ -24,7 +24,11 @@
  * previously-served event that became followers-only, cancelled or deleted — at every position (oldest, newest,
  * last item, empty feed, beyond the page limit and across 304 refreshes). Events that merely age out because
  * they started remain public history and are never withdrawn. A previously-served event moved beyond the
- * 60-day window is instead withdrawn until it returns. Withdrawal always wins
+ * 60-day window is instead withdrawn until it returns. A withdrawal is named for WITHDRAWN_KEEP_DAYS (30) from the
+ * first 200 body that names it (`withdrawn_at`), then left out, so the list and the query stay bounded; the receipt
+ * itself is kept for reconciliation. Serving the event publicly again clears that time, so a later withdrawal is
+ * named for the full period again. Receipts from before `withdrawn_at` existed stay listed until a body names them.
+ * Withdrawal always wins
  * over `items` and `restored` before serialization and the ETag is computed. A withdrawn event made public and
  * upcoming again returns inside `items` at its original position/timestamp when inside the page, or as a full
  * item in `restored` with its original `at` when below the page limit so Network can restore it at the original
@@ -40,6 +44,8 @@ const PATH = FEED_PATH;
 const MAX_LIMIT = 100;
 const WINDOW_DAYS = 60;
 const WINDOW_MS = WINDOW_DAYS * 24 * 60 * 60_000;
+const WITHDRAWN_KEEP_DAYS = 30;
+const WITHDRAWN_KEEP_MS = WITHDRAWN_KEEP_DAYS * 24 * 60 * 60_000;
 const TITLE_MAX = 140;
 const DESCRIPTION_MAX = 220;
 const ID_RE = /^[A-Za-z0-9._:~-]{1,160}$/;
@@ -53,10 +59,12 @@ const CURRENT_SQL = `SELECT id, owner_subject, title, description, starts_at, cr
     LIMIT $3`;
 // Only witnessed public cards can be withdrawn or restored. 0007's old seed rows
 // are deliberately unverified; pre-upgrade Network cards use its own known-ID reconciliation.
+// A withdrawal first named before $4 (now - 30 days) is no longer listed.
 const WITHDRAWN_SQL = `SELECT p.source_id
     FROM today_feed_publications p
     LEFT JOIN today_events e ON e.id = p.source_id
-    WHERE p.publicly_served AND (e.id IS NULL OR e.status = 'cancelled'
+    WHERE p.publicly_served AND (p.withdrawn_at IS NULL OR p.withdrawn_at > $4::timestamptz)
+      AND (e.id IS NULL OR e.status = 'cancelled'
        OR e.visibility <> 'public' OR e.starts_at > $2::timestamptz)`;
 const RESTORED_SQL = `SELECT e.id, e.owner_subject, e.title, e.description, e.starts_at, e.created_at, e.updated_at
     FROM today_feed_publications p
@@ -71,8 +79,14 @@ const SNAPSHOT_SQL = `WITH upcoming AS (${CURRENT_SQL}),
         COALESCE((SELECT jsonb_agg(u ORDER BY u.created_at DESC, u.id DESC) FROM upcoming u), '[]'::jsonb) AS items,
         COALESCE((SELECT jsonb_agg(r.source_id ORDER BY r.source_id) FROM retired r), '[]'::jsonb) AS withdrawn,
         COALESCE((SELECT jsonb_agg(r ORDER BY r.created_at DESC, r.id DESC) FROM republished r), '[]'::jsonb) AS restored`;
-const MARK_WITHDRAWN_SQL = `UPDATE today_feed_publications SET withdrawn = true
-    WHERE publicly_served AND NOT withdrawn AND source_id = ANY($1::text[])`;
+// The first body that names a withdrawal starts its period; later bodies keep that time.
+const MARK_WITHDRAWN_SQL = `UPDATE today_feed_publications SET withdrawn = true, withdrawn_at = COALESCE(withdrawn_at, $2::timestamptz)
+    WHERE publicly_served AND (NOT withdrawn OR withdrawn_at IS NULL) AND source_id = ANY($1::text[])`;
+// An event public again (in or past the window's start) is no longer withdrawn: a later withdrawal starts a new period.
+const CLEAR_WITHDRAWN_AT_SQL = `UPDATE today_feed_publications p SET withdrawn_at = NULL
+    FROM today_events e
+    WHERE p.withdrawn_at IS NOT NULL AND e.id = p.source_id
+      AND e.visibility = 'public' AND e.status <> 'cancelled' AND e.starts_at <= $1::timestamptz`;
 
 /** Plain words for a feed card: no markup, no control characters, one line, trimmed and bounded. */
 function cleanText(value, max) {
@@ -216,7 +230,8 @@ function createTodayFeed({ s, log = console, now } = {}) {
         const nowIso = new Date(at).toISOString();
         const untilIso = new Date(at + WINDOW_MS).toISOString();
         return await db.tx(async () => {
-            const snapshot = await db.maybe(SNAPSHOT_SQL, [nowIso, untilIso, asked]);
+            const keepIso = new Date(at - WITHDRAWN_KEEP_MS).toISOString();
+            const snapshot = await db.maybe(SNAPSHOT_SQL, [nowIso, untilIso, asked, keepIso]);
             if (!snapshot) throw new Error('public feed snapshot missing');
             const withdrawn = (Array.isArray(snapshot?.withdrawn) ? snapshot.withdrawn : [])
                 .filter((id) => typeof id === 'string' && ID_RE.test(id))
@@ -232,7 +247,8 @@ function createTodayFeed({ s, log = console, now } = {}) {
             if (typeof accept === 'function') sent = accept(out) || null;
             if (witness && sent) {
                 const retired = (Array.isArray(sent.withdrawnIds) ? sent.withdrawnIds : []).filter((id) => wkeys.has(id));
-                if (retired.length) await db.query(MARK_WITHDRAWN_SQL, [retired]);
+                if (retired.length) await db.query(MARK_WITHDRAWN_SQL, [retired, nowIso]);
+                await db.query(CLEAR_WITHDRAWN_AT_SQL, [untilIso]);
                 // Record only cards in the public body actually sent, never preliminary
                 // candidates, HEAD metadata or a 304. Previously verified restorations stay durable.
                 await recordServed(db, (Array.isArray(sent.itemIds) ? sent.itemIds : []).filter((id) => served.has(id)));
@@ -313,5 +329,5 @@ function createTodayFeed({ s, log = console, now } = {}) {
 
 module.exports = {
     createTodayFeed, feedItems, recordServed, validatorMatches, cleanText, whenLabel, clampLimit,
-    SITE, SITE_NAME, ORIGIN, FEED_PATH, PATH, MAX_LIMIT, WINDOW_DAYS, TITLE_MAX, DESCRIPTION_MAX,
+    SITE, SITE_NAME, ORIGIN, FEED_PATH, PATH, MAX_LIMIT, WINDOW_DAYS, WITHDRAWN_KEEP_DAYS, TITLE_MAX, DESCRIPTION_MAX,
 };

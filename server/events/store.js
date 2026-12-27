@@ -81,11 +81,23 @@ function createEventsStore({ s, log = console }) {
         return await db.maybe('SELECT * FROM today_events WHERE id = $1', [id]);
     }
 
-    async function byIdForViewer(id, subject) {
+    /** True when `follows(owner)` (identity/follows viewerFollows) says yes; a missing check or any error is no. */
+    async function followsOwner(follows, owner) {
+        if (typeof follows !== 'function') return false;
+        try { return (await follows(owner)) === true; } catch { return false; }
+    }
+
+    /**
+     * The event as this viewer may see it, or null. A followers-only event is for its owner and, when `follows` is
+     * given, for a viewer Network says follows the owner; the row is read again after that answer.
+     */
+    async function byIdForViewer(id, subject, { follows = null } = {}) {
         const row = await byId(id);
         if (!row) return null;
-        if (row.visibility === 'followers' && row.owner_subject !== subject) return null;
-        return row;
+        if (row.visibility !== 'followers' || (subject && row.owner_subject === subject)) return row;
+        if (!subject || !(await followsOwner(follows, row.owner_subject))) return null;
+        const again = await byId(id);
+        return again && again.owner_subject === row.owner_subject ? again : null;
     }
 
     /**
@@ -120,6 +132,11 @@ function createEventsStore({ s, log = console }) {
                 return proven ? { id, status: 'removed', at: nowIso() } : null;
             }
             if (row.public_event) {
+                // Network may show it again: a later withdrawal is named for its full period.
+                if (proven) {
+                    await db.exec(`UPDATE today_feed_publications SET withdrawn_at = NULL
+                        WHERE source_id = $1 AND withdrawn_at IS NOT NULL`, [id]);
+                }
                 // PostgreSQL JSON serializes timestamptz differently from typed row columns.
                 // Restore the ordinary event wire's dates before handing it to wire().
                 const event = row.public_event;
@@ -157,8 +174,10 @@ function createEventsStore({ s, log = console }) {
             witnessed AS (
                 INSERT INTO today_feed_publications (source_id, publicly_served)
                 SELECT id, true FROM public_page WHERE id ~ '^[A-Za-z0-9._:~-]{1,160}$'
-                ON CONFLICT (source_id) DO UPDATE SET publicly_served = true, withdrawn = false
-                WHERE NOT today_feed_publications.publicly_served
+                ON CONFLICT (source_id) DO UPDATE SET publicly_served = true,
+                    withdrawn = today_feed_publications.withdrawn AND today_feed_publications.publicly_served,
+                    withdrawn_at = NULL
+                WHERE NOT today_feed_publications.publicly_served OR today_feed_publications.withdrawn_at IS NOT NULL
             )
             SELECT * FROM public_page ORDER BY starts_at ASC, id ASC` : pageSql, args);
         return rows.map(wire);
@@ -280,13 +299,18 @@ function createEventsStore({ s, log = console }) {
         return { ok: true, value: n };
     }
 
-    async function remind({ subject, id, minutesBefore, now = s.now() }) {
+    async function remind({ subject, id, minutesBefore, now = s.now(), follows = null }) {
         const minutes = validateMinutes(minutesBefore);
         if (!minutes.ok) return minutes;
+        // Network is asked before the transaction, never inside it; the row is checked again in it.
+        const before = await byId(id);
+        const follower = !!before && before.visibility === 'followers' && before.owner_subject !== subject
+            && await followsOwner(follows, before.owner_subject) ? before.owner_subject : null;
         try {
             return await s.tx(async () => {
                 const row = await db.maybe('SELECT * FROM today_events WHERE id = $1', [id]);
-                if (!row || (row.visibility === 'followers' && row.owner_subject !== subject)) throw new StoreRefusal(404, 'today.not_found', null, 'no such event');
+                if (!row || (row.visibility === 'followers' && row.owner_subject !== subject
+                    && row.owner_subject !== follower)) throw new StoreRefusal(404, 'today.not_found', null, 'no such event');
                 if (row.status === 'cancelled' || row.status === 'done') throw new StoreRefusal(409, 'today.locked', 'status', 'a cancelled or done event cannot be reminded');
                 const remindAt = new Date(new Date(row.starts_at).getTime() - minutes.value * 60_000).toISOString();
                 const saved = await db.one(

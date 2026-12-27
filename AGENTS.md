@@ -95,6 +95,9 @@ replay, reminders claimed once, the brief, the pages, imports and account export
 - **The private feed is a bearer token:** rotate replaces it and the old URL is 404 at once; export
   includes the feed row without the token.
 - **Followers-only events are absent from public lists**, not filtered in the page; `follows_unavailable`
-  is the honest answer when Network is down.
+  is the honest answer when Network is down. One opens (`/e/:id`, `.ics`, `GET /api/v1/events/:id`, remind) for its
+  owner and for a viewer whose own-token follows read lists the owner (`follows.viewerFollows`); Network down is 404.
+- **Feed withdrawals are named for 30 days** from the first body that names them (`withdrawn_at`); serving the event
+  publicly again (feed, legacy list, reconciliation) clears it. Receipts are kept for reconciliation.
 - **Imports never invent a date:** a parsed calendar entry keeps its source and time; a holiday is
   labelled as a holiday.
