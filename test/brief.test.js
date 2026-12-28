@@ -1,7 +1,8 @@
 'use strict';
 /**
  * The brief: sections from real rows (later today, today's reminders), up to three Rundown items, the Rundown
- * section omitted when Live fails, and one stored brief per subject per day.
+ * section omitted when Live fails, and one stored brief per subject per day. The daily job reads the Rundown once
+ * for all its briefs, and runs one pass at a time.
  */
 const assert = require('assert');
 const http = require('http');
@@ -9,8 +10,12 @@ const { boot, check, done } = require('./helpers/boot');
 
 async function startLive() {
     let fail = false;
-    const server = http.createServer((req, res) => {
+    let hits = 0;
+    let hold = null;   // a promise the answer waits for: Live being slow
+    const server = http.createServer(async (req, res) => {
         if (req.url !== '/api/rundown') { res.writeHead(404); res.end('{}'); return; }
+        hits++;
+        if (hold) await hold;
         if (fail) { res.writeHead(500); res.end('{}'); return; }
         const now = Date.now();
         const yesterday = new Date(now - 24 * 60 * 60_000).toISOString();
@@ -27,7 +32,11 @@ async function startLive() {
         }));
     });
     await new Promise((r) => server.listen(0, '127.0.0.1', r));
-    return { url: `http://127.0.0.1:${server.address().port}`, fail(v) { fail = v; }, close: () => new Promise((r) => server.close(r)) };
+    return {
+        url: `http://127.0.0.1:${server.address().port}`, fail(v) { fail = v; },
+        get hits() { return hits; }, slow() { let go; hold = new Promise((r) => { go = r; }); return () => { hold = null; go(); }; },
+        close: () => new Promise((r) => server.close(r)),
+    };
 }
 
 (async () => {
@@ -102,6 +111,26 @@ async function startLive() {
         const before = Number(n);
         await t.ctx.brief.runOnce({ now: six.getTime(), force: true });
         assert.strictEqual(Number(await t.ctx.s.db.value('SELECT COUNT(*)::int AS n FROM today_briefs')), before);
+    });
+
+    await check('the daily job reads the Rundown once for everyone, and a second pass waits for the first to end', async () => {
+        const nextSix = Date.UTC(new Date(now).getUTCFullYear(), new Date(now).getUTCMonth(), new Date(now).getUTCDate() + 1, 6, 0, 0);
+        const before = live.hits;
+        const go = live.slow();
+        const first = t.ctx.brief.runOnce({ now: nextSix, force: true });
+        while (live.hits === before) await new Promise((r) => setTimeout(r, 5));   // the first pass is waiting on Live
+        const second = await t.ctx.brief.runOnce({ now: nextSix, force: true });
+        assert.strictEqual(second.skipped, 'running', 'a pass started while one is going returns at once');
+        go();
+        const r = await first;
+        assert.ok(r.subjects >= 3 && r.built === r.subjects, `briefs built: ${r.built} of ${r.subjects}`);
+        assert.strictEqual(live.hits - before, 1, 'one Rundown read for the whole pass, not one per person');
+        const day = new Date(nextSix).toISOString().slice(0, 10);
+        const stored = await t.ctx.s.db.many('SELECT body FROM today_briefs WHERE day = $1::date', [day]);
+        assert.strictEqual(stored.length, r.subjects);
+        assert.ok(stored.every((b) => (b.body || []).some((sec) => sec.id === 'yesterday')), 'every brief has the Rundown it shares');
+        const after = await t.ctx.brief.runOnce({ now: nextSix, force: true });
+        assert.strictEqual(after.subjects, r.subjects, 'the next pass runs again once the first has ended');
     });
 
     await t.close();

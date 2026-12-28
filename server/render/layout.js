@@ -99,7 +99,7 @@ ${seo.feedLinkTags({ rss: '/feed.xml', atom: '/feed.atom', json: '/feed.json', t
 <script src="${asset('js/today.js')}" defer></script>
 ${(o.styles || []).map((name) => `<link rel="stylesheet" href="${require('openvibe-shared/serve').url(name)}">`).join('\n')}
 ${render(scripts)}
-<meta name="ov-boost" content="today@${require('./html').esc(RELEASE)}">
+${o.config.offline ? '<meta name="today-offline" content="on">\n' : ''}<meta name="ov-boost" content="today@${require('./html').esc(RELEASE)}">
 <script src="${require('openvibe-shared/serve').url('boost.js')}" data-main="#main" defer></script>`,
         body: `<a class="skip" href="#main">Skip to content</a>
 <div id="navbar-mount"></div>

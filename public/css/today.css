@@ -381,3 +381,10 @@ html.ov-motion .td-demo-toast { animation: td-toast 4.5s ease-in-out infinite; }
 
 /* Task 240: the home cards are keyboard stops, so give them a visible ring. */
 main .td-ev-link:focus-visible, main .td-agent-link:focus-visible, main .td-demo-btn:focus-visible, main .td-chip:focus-visible, main .td-more:focus-visible { outline: 2px solid var(--room-accent, var(--accent, #f59e0b)); outline-offset: 2px; }
+
+/* Offline reading (plan 215): the saved copy says so, with a way back to the live page. */
+.td-offline { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; margin: 12px auto 0; max-width: 1180px; padding: 8px 16px; border-bottom: 1px solid var(--border); background: var(--bg-secondary); color: var(--text-secondary); font-size: .92rem; line-height: 1.45; }
+.td-offline a, .td-offline-again { display: inline-flex; align-items: center; min-height: 44px; font-weight: 700; color: var(--room-strong, var(--accent)); }
+.td-offline-list { margin: 12px 0; padding: 0; list-style: none; line-height: 1.4; overflow-wrap: anywhere; }
+.td-offline-list a { display: flex; align-items: center; min-height: 44px; }
+@media (pointer: fine) { .td-offline a, .td-offline-again, .td-offline-list a { min-height: 0; } .td-offline-list a { padding: 4px 0; } }
