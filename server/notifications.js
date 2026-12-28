@@ -1,7 +1,8 @@
 'use strict';
 
 /**
- * Network notifications for a due reminder. A reminder row stores the person's usr_ subject; Network's push route
+ * Network notifications for a due reminder, sent as keyed notices (one row per person and key) so a retry never makes a
+ * second one, and withdrawn again when the event is cancelled. A reminder row stores the person's usr_ subject; Network
  * wants its numeric user id, resolved in batches through POST /internal/identity/resolve-batch and cached. Both calls
  * use this service's own client-credentials token for audience openvibe.network (identity.subject.resolve and
  * network.notifications.push).
@@ -41,15 +42,50 @@ function createNotifier({ config, s, fetchImpl = globalThis.fetch, log = console
             });
             if (!res.ok) throw new Error(`identity resolve-batch ${res.status}`);
             const body = await res.json().catch(() => null);
-            const results = (body && body.results) || {};
+            // Only Network's own answer says a person is absent: { results } naming every subject asked, null for one
+            // it has no user for. Anything else (an HTML or empty 200 from something in between, a subject left out,
+            // a projection without a user id) is an error and is not cached, so a withdrawal is kept and retried.
+            const results = body && typeof body.results === 'object' && body.results && !Array.isArray(body.results) ? body.results : null;
+            if (!results) throw new Error(`identity resolve-batch ${res.status}: not a Network answer`);
+            const found = new Map();
             for (const subject of batch) {
+                if (!Object.prototype.hasOwnProperty.call(results, subject)) throw new Error(`identity resolve-batch ${res.status}: ${subject} not answered`);
                 const user = results[subject];
-                const userId = user && Number.isFinite(Number(user.network_user_id)) ? Number(user.network_user_id) : null;
+                if (user === null) { found.set(subject, null); continue; }
+                const userId = user && typeof user === 'object' ? Number(user.network_user_id) : NaN;
+                if (!Number.isSafeInteger(userId) || userId <= 0) throw new Error(`identity resolve-batch ${res.status}: no user id for ${subject}`);
+                found.set(subject, userId);
+            }
+            for (const [subject, userId] of found) {
                 cache.set(subject, { at: s.now(), expires: s.now() + ttl, userId });
                 out.set(subject, userId);
             }
         }
         return out;
+    }
+
+    /** Network's keys are lower case; a ULID is case-insensitive, so the event id lower-cased is still unique. */
+    const reminderKey = (eventId) => `reminder:${String(eventId).toLowerCase()}`;
+
+    /**
+     * POST one keyed notice route (network.notification-upsert-request@1). The same (person, key) is one row at
+     * Network, so a retry after a lost answer updates the row in place instead of notifying a second time.
+     */
+    async function post(path, body, { notFound = false } = {}) {
+        const res = await fetchImpl(`${config.networkInternalUrl}${path}`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Accept: 'application/json', ...(await pushTokens.authHeaders()) },
+            body: JSON.stringify(body),
+            signal: AbortSignal.timeout(10_000),
+        });
+        const json = await res.json().catch(() => null);
+        // Only Network's own "no row with that key" is an empty answer; a bare 404 (a missing route) is an error.
+        if (notFound && res.status === 404 && json && json.error === 'not_found') return { not_found: true };
+        if (!res.ok) throw new Error(`notification ${path.split('/').pop()} ${res.status}`);
+        // Network answers every success with { ok: true }; anything else (an empty or HTML 200 from something in
+        // between) is not proof the notice was saved or withdrawn.
+        if (!json || json.ok !== true) throw new Error(`notification ${path.split('/').pop()} ${res.status}: not a Network answer`);
+        return json;
     }
 
     function titleFor(event, now) {
@@ -77,18 +113,27 @@ function createNotifier({ config, s, fetchImpl = globalThis.fetch, log = console
             service: 'today',
             url: `${String(config.baseUrl).replace(/\/+$/, '')}/e/${event.id}`,
         };
-        const res = await fetchImpl(`${config.networkInternalUrl}/internal/notifications/push`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json', Accept: 'application/json', ...(await pushTokens.authHeaders()) },
-            body: JSON.stringify(body),
-            signal: AbortSignal.timeout(10_000),
-        });
-        if (!res.ok) throw new Error(`notification push ${res.status}`);
-        return { ok: true, user_id: userId, title };
+        const out = await post('/internal/notifications/upsert', { ...body, key: reminderKey(event.id) });
+        if (out.skipped) return { ok: false, reason: String(out.skipped) };
+        return { ok: true, user_id: userId, title, created: Boolean(out.created) };
+    }
+
+    /**
+     * Withdraw the notice a cancelled (or erased) event's reminder left: the keyed row is marked resolved and read and
+     * expires now. A row Network never made (it was sent before notices were keyed, or the send never landed) is
+     * `not_found`, which is done; any other answer throws, so the caller keeps the retraction for the next tick.
+     */
+    async function retractReminder({ subject, eventId, now = s.now() }) {
+        if (!canSend) throw new Error('TODAY_OAUTH_CLIENT_SECRET is not set: Today cannot withdraw a notification');
+        const userId = (await resolveUserIds([subject])).get(subject);
+        if (!userId) return { ok: true, reason: 'no_user' };
+        const out = await post('/internal/notifications/resolve',
+            { user_id: userId, key: reminderKey(eventId), expires_at: new Date(now).toISOString() }, { notFound: true });
+        return out.not_found ? { ok: true, reason: 'not_found' } : { ok: true, reason: 'resolved' };
     }
 
     /** A person's own reminder: their words as the title, a link back to where it came from (or their reminders). */
-    async function sendMine({ subject, reminder }) {
+    async function sendMine({ subject, reminder, occurrence = null }) {
         if (!canSend) throw new Error('TODAY_OAUTH_CLIENT_SECRET is not set: Today cannot send a notification');
         const ids = await resolveUserIds([subject]);
         const userId = ids.get(subject);
@@ -108,19 +153,17 @@ function createNotifier({ config, s, fetchImpl = globalThis.fetch, log = console
             service: 'today',
             url: reminder.url || `${base}/me#reminders`,
         };
-        const res = await fetchImpl(`${config.networkInternalUrl}/internal/notifications/push`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json', Accept: 'application/json', ...(await pushTokens.authHeaders()) },
-            body: JSON.stringify(body),
-            signal: AbortSignal.timeout(10_000),
-        });
-        if (!res.ok) throw new Error(`notification push ${res.status}`);
+        // One keyed row per occurrence: a retry after a lost answer updates it instead of notifying twice.
+        const at = Date.parse(occurrence || '');
+        const out = await post('/internal/notifications/upsert',
+            { ...body, key: `mine:${String(reminder.id).toLowerCase()}:${Number.isFinite(at) ? at : s.now()}` });
+        if (out.skipped) return { ok: false, reason: String(out.skipped) };
         return { ok: true, user_id: userId, title: body.title };
     }
 
     function clear(subject = null) { if (subject) cache.delete(subject); else cache.clear(); }
 
-    return { sendReminder, sendMine, resolveUserIds, clear, titleFor, canSend };
+    return { sendReminder, sendMine, retractReminder, reminderKey, resolveUserIds, clear, titleFor, canSend };
 }
 
 module.exports = { createNotifier };
