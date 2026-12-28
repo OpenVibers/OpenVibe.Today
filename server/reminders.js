@@ -5,9 +5,21 @@
  * `UPDATE … SET sent_at = now() WHERE … AND sent_at IS NULL RETURNING`, so two processes never send twice. A send
  * failure puts the claim back for the next tick; a cancelled or done event's reminder never sends. Each notice is keyed
  * per person and event, so a retry after a lost answer is the same notice, and a cancellation withdraws it.
+ *
+ * A followers-only event of someone else was reminded as a follower. The job holds no token of the person's, so it
+ * cannot ask Network whether they still follow: when the last answer read with their own token no longer lists the
+ * owner nothing is sent, and otherwise the notice names nothing of the event (its link, /e/:id, asks Network again).
  */
-function createReminders({ config, s, events, mine = null, notifier, log = console, intervalMs = 60_000 }) {
+function createReminders({ config, s, events, mine = null, notifier, follows = null, log = console, intervalMs = 60_000 }) {
     let timer = null;
+
+    /** 'named' for a public or own event; for a followers-only one of someone else 'unnamed', or 'none' after an unfollow. */
+    function audience(subject, event) {
+        if (!event || event.visibility === 'public' || event.owner_subject === subject) return 'named';
+        if (event.visibility !== 'followers') return 'none';
+        if (follows && follows.lastGood && follows.lastGood.has(subject) && !follows.peek(subject).includes(event.owner_subject)) return 'none';
+        return 'unnamed';
+    }
     const stats = { sent: 0, failed: 0, skipped: 0, retracted: 0, last_error: null, last_run: null };
 
     async function runOnce({ now = s.now() } = {}) {
@@ -18,8 +30,10 @@ function createReminders({ config, s, events, mine = null, notifier, log = conso
         for (const row of due) {
             const claimed = await events.claimReminder(row.subject, row.event_id, now);
             if (!claimed) { skipped++; continue; }
+            const shown = audience(row.subject, claimed.event);
+            if (shown === 'none') { skipped++; stats.skipped++; continue; }
             try {
-                const out = await notifier.sendReminder({ subject: row.subject, event: claimed.event, now });
+                const out = await notifier.sendReminder({ subject: row.subject, event: claimed.event, now, unnamed: shown === 'unnamed' });
                 if (out && out.ok) { sent++; stats.sent++; } else { skipped++; stats.skipped++; }
             } catch (err) {
                 failed++;

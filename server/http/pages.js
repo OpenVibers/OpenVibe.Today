@@ -195,7 +195,7 @@ function createPageRoutes(ctx) {
         if (!row) return notFound(req, res, 'No such event');
         const e = events.wire(row);
         const own = !!subject && row.owner_subject === subject;
-        const reminder = subject ? ((await events.listReminders(subject)).find((x) => x.event_id === e.id) || null) : null;
+        const reminder = subject ? ((await events.listReminders(subject, { follows: viewerFollows(req) })).find((x) => x.event_id === e.id) || null) : null;
         if (reminder && reminder.minutes_before == null) reminder.minutes_before = Math.round((new Date(e.starts_at).getTime() - new Date(reminder.remind_at).getTime()) / 60000);
         const end = eventEnd(e);
         const publicEvent = e.visibility === 'public' && e.status !== 'cancelled';
@@ -215,7 +215,7 @@ function createPageRoutes(ctx) {
         if (!signedIn(req)) return page(req, res, { title: 'Your agenda', body: raw(views.signIn({ title: 'Your agenda', text: 'Your events, your reminders and the channels you follow, in one place and in your own calendar app.', next: '/me' })) }, 401);
         const p = person(req);
         const a = await agenda.forSubject({ subject: p.subject, token: p.token, days: 14, now: s.now() });
-        const reminders = await events.listReminders(p.subject);
+        const reminders = await events.listReminders(p.subject, { follows: viewerFollows(req) });
         const token = await feeds.getOrCreate(p.subject);
         const own = mine ? await mine.list(p.subject) : [];
         const cals = calendarImports ? await calendarImports.list(p.subject) : [];

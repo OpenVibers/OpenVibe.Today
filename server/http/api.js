@@ -208,7 +208,8 @@ function createApi(ctx) {
     });
 
     r.get('/me/reminders', requirePerson, async (req, res) => {
-        res.json({ reminders: await events.listReminders(req.principal.subject) });
+        const p = req.principal;
+        res.json({ reminders: await events.listReminders(p.subject, { follows: follows.viewerFollows(p.subject, p.token) }) });
     });
 
     // ── A person's own reminders (plan L48, R1) ────────────

@@ -356,7 +356,12 @@ function createEventsStore({ s, log = console }) {
         });
     }
 
-    async function listReminders(subject, { now = s.now() } = {}) {
+    /**
+     * A person's upcoming reminders. A followers-only event of someone else is listed only while `follows` (identity/
+     * follows viewerFollows, the person's own token) says they follow its owner: set as a follower and unfollowed, or
+     * asked while Network is down, the reminder stays but its event is not shown.
+     */
+    async function listReminders(subject, { now = s.now(), follows = null } = {}) {
         const rows = await db.many(
             `SELECT r.event_id, r.remind_at, r.sent_at, r.created_at, e.*
              FROM today_reminders r JOIN today_events e ON e.id = r.event_id
@@ -364,7 +369,17 @@ function createEventsStore({ s, log = console }) {
              ORDER BY r.remind_at ASC, r.event_id ASC`,
             [subject, new Date(now).toISOString()],
         );
-        return rows.map((r) => ({
+        const allowed = new Map();
+        const shown = [];
+        for (const r of rows) {
+            if (r.visibility !== 'public' && r.owner_subject !== subject) {
+                if (r.visibility !== 'followers') continue;
+                if (!allowed.has(r.owner_subject)) allowed.set(r.owner_subject, await followsOwner(follows, r.owner_subject));
+                if (!allowed.get(r.owner_subject)) continue;
+            }
+            shown.push(r);
+        }
+        return shown.map((r) => ({
             event_id: r.event_id,
             remind_at: iso(r.remind_at),
             sent_at: iso(r.sent_at),
