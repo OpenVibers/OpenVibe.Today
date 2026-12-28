@@ -86,9 +86,10 @@
         if (!ringTimer && document.querySelector('[data-ring]')) ringTimer = setInterval(ringTick, 60000);
     }
     if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', run); else run();
-    // Remind me: the form's time zone is the device's, and the words are read back as they are typed.
+    // Remind me: the form's time zone is the device's, and the words are read back as they are typed. Only the hidden
+    // fields: the schedule form's menu is the person's choice, and run() fills it only while it still says UTC.
     function remindForm() {
-        document.querySelectorAll('[data-tz]').forEach(function (el) { el.value = zone; });
+        document.querySelectorAll('input[data-tz]').forEach(function (el) { el.value = zone; });
         var form = document.querySelector('[data-remind-preview]');
         if (!form || form.getAttribute('data-ready')) return;
         form.setAttribute('data-ready', '1');

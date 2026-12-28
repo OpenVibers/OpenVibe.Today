@@ -83,7 +83,9 @@ function createBrief({ config, s, agenda, fetchImpl = globalThis.fetch, log = co
         }
     }
 
-    async function buildBrief(subject, { now = s.now(), tz = 'UTC', token = null } = {}) {
+    // `rundown`: the Rundown items the daily job read once for the whole pass (null when Live did not answer); left out,
+    // the brief reads them itself.
+    async function buildBrief(subject, { now = s.now(), tz = 'UTC', token = null, rundown: given } = {}) {
         if (!isIanaZone(tz)) tz = 'UTC';
         const day = dayIn(tz, now);
         const sections = [];
@@ -107,7 +109,7 @@ function createBrief({ config, s, agenda, fetchImpl = globalThis.fetch, log = co
             .map((r) => ({ text: `${r.title} — reminder at ${timeIn(tz, new Date(r.remind_at).getTime())}`, url: `${base}/e/${r.id}`, action: 'remind' }));
         if (reminders.length) sections.push({ id: 'your-reminders', title: 'Your reminders', items: reminders });
 
-        const rundown = await rundownItems(now);
+        const rundown = given !== undefined ? given : await rundownItems(now);
         if (rundown && rundown.length) sections.push({ id: 'yesterday', title: 'Yesterday on OpenVibe', items: rundown });
 
         return { day, sections };
@@ -127,10 +129,19 @@ function createBrief({ config, s, agenda, fetchImpl = globalThis.fetch, log = co
         return { day: built.day, sections: stored ? (stored.body || []) : built.sections };
     }
 
-    /** The daily job: subjects with a reminder, an own event or a feed in the last 30 days. */
+    /**
+     * The daily job: subjects with a reminder, an own event or a feed in the last 30 days. The Rundown is read once for
+     * the pass, not once per person, and one pass runs at a time: a call while one is going returns at once.
+     */
+    let running = false;
     async function runOnce({ now = s.now(), force = false } = {}) {
         const at = new Date(now);
         if (!force && at.getUTCHours() !== config.brief.hourUtc) return { built: 0, skipped: 'hour' };
+        if (running) return { built: 0, skipped: 'running' };
+        running = true;
+        try { return await pass(now); } finally { running = false; }
+    }
+    async function pass(now) {
         const cutoff = new Date(now - config.brief.activeDays * 24 * 60 * 60_000).toISOString();
         const rows = await db.many(
             `SELECT DISTINCT subject FROM (
@@ -141,9 +152,10 @@ function createBrief({ config, s, agenda, fetchImpl = globalThis.fetch, log = co
             [cutoff],
         );
         let built = 0;
+        const rundown = rows.length ? await rundownItems(now) : null;   // one read for every brief of the pass
         for (const row of rows) {
             try {
-                await getOrBuild(row.subject, { now, tz: 'UTC' });
+                await getOrBuild(row.subject, { now, tz: 'UTC', rundown });
                 built++;
             } catch (err) {
                 log.warn(`[OpenVibe.Today] brief for ${row.subject} failed: ${(err && err.message) || err}`);

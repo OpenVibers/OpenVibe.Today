@@ -10,7 +10,7 @@
  *   me({ name, agenda, reminders, feedUrl, now })    the person's agenda, reminders, calendars and private feed
  *   week({ name, week, problems, country, countries }) the person's week, day by day (server/week.js, plan L48 R3)
  *   brief({ out, name, tz })                         the day's brief
- *   schedule({ values, problem, zones })             the schedule form
+ *   schedule({ values, problem, picked })            the schedule form
  *   signIn({ title, text, next })                    a page that needs an account
  *   developers()                                     the API, the feeds and the topics
  *   notFound()
@@ -471,7 +471,9 @@ ${sections.length ? `<div class="td-brief-grid">${sections.map((sec) => `<sectio
 const ZONES = ['UTC', 'America/Los_Angeles', 'America/Denver', 'America/Chicago', 'America/New_York', 'America/Halifax', 'America/Sao_Paulo', 'Europe/London', 'Europe/Dublin', 'Europe/Lisbon', 'Europe/Paris', 'Europe/Berlin', 'Europe/Madrid', 'Europe/Rome', 'Europe/Amsterdam', 'Europe/Stockholm', 'Europe/Warsaw', 'Europe/Athens', 'Europe/Istanbul', 'Africa/Lagos', 'Africa/Johannesburg', 'Asia/Dubai', 'Asia/Kolkata', 'Asia/Bangkok', 'Asia/Singapore', 'Asia/Shanghai', 'Asia/Seoul', 'Asia/Tokyo', 'Australia/Perth', 'Australia/Sydney', 'Pacific/Auckland', 'Pacific/Honolulu'];
 const LENGTHS = [[30, '30 minutes'], [60, '1 hour'], [90, '1½ hours'], [120, '2 hours'], [180, '3 hours'], [240, '4 hours'], [360, '6 hours']];
 
-function schedule({ values = {}, problem = null } = {}) {
+// `picked`: the zone came from the person (?tz= or the form they sent), so the page's script leaves the menu as it is,
+// UTC too; otherwise the script moves a menu still on UTC to the device's zone.
+function schedule({ values = {}, problem = null, picked = false } = {}) {
     const v = { kind: 'stream', visibility: 'public', length: '120', tz: 'UTC', ...values };
     const zones = ZONES.includes(v.tz) ? ZONES : [v.tz, ...ZONES];
     const radio = (name, val, label, hint) => `<label class="td-opt"><input type="radio" name="${name}" value="${val}"${String(v[name]) === val ? ' checked' : ''}><span><b>${esc(label)}</b>${hint ? `<small>${esc(hint)}</small>` : ''}</span></label>`;
@@ -484,7 +486,7 @@ ${problem ? `<p class="td-note is-bad" role="alert">${esc(problem)}</p>` : ''}
 <label class="td-field"><span>Title</span><input name="title" type="text" maxlength="120" required value="${esc(v.title || '')}" placeholder="Robot build, part 2"></label>
 <div class="td-row"><label class="td-field"><span>Starts</span><input name="starts_at" type="datetime-local" required value="${esc(v.starts_at || '')}"></label>
 <label class="td-field"><span>How long</span><select name="length">${LENGTHS.map(([m, l]) => `<option value="${m}"${String(v.length) === String(m) ? ' selected' : ''}>${esc(l)}</option>`).join('')}</select></label></div>
-<label class="td-field"><span>Time zone</span><select name="tz" data-tz>${zones.map((z) => `<option value="${esc(z)}"${z === v.tz ? ' selected' : ''}>${esc(z.replace(/_/g, ' '))}</option>`).join('')}</select><small>The time above is read in this zone. Everyone sees it in their own.</small></label>
+<label class="td-field"><span>Time zone</span><select name="tz" data-tz${picked ? ' data-picked="1"' : ''}>${zones.map((z) => `<option value="${esc(z)}"${z === v.tz ? ' selected' : ''}>${esc(z.replace(/_/g, ' '))}</option>`).join('')}</select><small>The time above is read in this zone. Everyone sees it in their own.</small></label>
 <label class="td-field"><span>Description <i>optional</i></span><textarea name="description" rows="3" maxlength="1000" placeholder="What you are doing, who is joining">${esc(v.description || '')}</textarea></label>
 <fieldset class="td-opts"><legend>Who can see it?</legend>${radio('visibility', 'public', 'Everyone', 'Here, on your channel and in feeds')}${radio('visibility', 'followers', 'Followers', 'Only people who follow you')}</fieldset>
 <div class="td-acts"><button class="ovk-btn ovk-btn--primary" type="submit" data-ov-guide="today.schedule">Schedule it</button><a class="ovk-btn ovk-btn--quiet" href="/me">Back to your agenda</a></div>
