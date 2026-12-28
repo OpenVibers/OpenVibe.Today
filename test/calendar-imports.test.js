@@ -4,7 +4,8 @@
  * a zone, an all-day event, a weekly rule with BYDAY, an excluded day, a cancelled event, a rule that is too clever,
  * and a clock change. Reading it safely: a private address refused, a redirect to a private address refused, a body
  * too big, an answer that is not a calendar. Then the week that shows it, the five addresses a person may keep, the
- * half-hour between two reads, and a form post from another site refused.
+ * half-hour between two reads (a read that failed counts too, and two views at once read once), and a form post from
+ * another site refused.
  */
 const assert = require('assert');
 const { boot, check, done } = require('./helpers/boot');
@@ -211,6 +212,110 @@ const privateLookup = (host, opts, cb) => cb(null, [{ address: '10.0.0.5', famil
             } finally {
                 await t2.close();
             }
+        });
+
+        await check('an address that did not answer is tried again after half an hour, not on every view', async () => {
+            let tries = 0;
+            let answer = async () => { throw new Error('the address did not answer'); };
+            const t3 = await boot({ now: () => clock, calendarFetch: async () => { tries++; return answer(); } });
+            const eve = t3.network.addUser('eve');
+            try {
+                await t3.get('/me/calendars', { as: eve, form: { url: 'https://slow.example.com/cal.ics', name: 'Slow' } });
+                assert.strictEqual((await t3.get('/me/week', { as: eve })).status, 200);
+                assert.strictEqual(tries, 1, 'the first view tried it');
+                clock += 5 * 60_000;
+                const again = await t3.get('/me/week', { as: eve });
+                assert.strictEqual(tries, 1, 'a view five minutes later does not wait on it again');
+                assert.match(again.text, /Slow: the address did not answer/, 'and still says why');
+                clock += 26 * 60_000;
+                const waiting = [];   // the address is slow: every read waits until the test lets them all answer
+                answer = () => new Promise((r) => waiting.push(() => r({ status: 200, headers: { 'content-type': 'text/calendar' }, body: ICS })));
+                const both = Promise.all([t3.get('/me/week', { as: eve }), t3.get('/me/week', { as: eve })]);
+                while (!waiting.length) await new Promise((r) => setTimeout(r, 5));
+                await new Promise((r) => setTimeout(r, 100));
+                waiting.forEach((go) => go());
+                const [one, two] = await both;
+                assert.strictEqual(tries, 2, 'after half an hour it is tried again, once for two views at the same moment');
+                assert.ok([one, two].some((p) => p.text.includes('Imported meeting')), 'and the copy shows');
+                const later = await t3.get('/me/week', { as: eve });
+                assert.ok(later.text.includes('Imported meeting'));
+                assert.ok(!/the address did not answer/.test(later.text), 'the reason is gone once it was read');
+                assert.strictEqual(tries, 2);
+            } finally {
+                await t3.close();
+            }
+        });
+
+        await check('an address that failed before this change is tried on the next view', async () => {
+            let tries = 0;
+            const t4 = await boot({ now: () => clock, calendarFetch: async () => { tries++; return { status: 200, headers: { 'content-type': 'text/calendar' }, body: ICS }; } });
+            const fay = t4.network.addUser('fay');
+            try {
+                await t4.get('/me/calendars', { as: fay, form: { url: 'https://old.example.com/cal.ics', name: 'Old' } });
+                // As the earlier release left it: a copy two hours old, and the reason the last read failed.
+                const db = t4.ctx.s.db;
+                const id = await db.value('SELECT id FROM today_calendar_imports WHERE url = $1', ['https://old.example.com/cal.ics']);
+                await db.exec('INSERT INTO today_calendar_import_cache (import_id, body, fetched_at) VALUES ($1, $2, $3::timestamptz)', [id, ICS, new Date(clock - 2 * 60 * 60_000).toISOString()]);
+                await db.exec("UPDATE today_calendar_imports SET last_error = 'timed out' WHERE id = $1", [id]);
+                const page = await t4.get('/me/week', { as: fay });
+                assert.strictEqual(tries, 1);
+                assert.ok(page.text.includes('Imported meeting') && !page.text.includes('timed out'));
+            } finally {
+                await t4.close();
+            }
+        });
+
+        await check('concurrent-retry-keeps-known-problem: two views retrying a failed calendar at once both say why', async () => {
+            // Its own clock and database handle: the claim is held until both views have reached it, so both read the
+            // stale copy first and one of them loses the claim, the way two views at the same moment do.
+            let now = Date.parse('2026-12-01T09:00:00Z');
+            let tries = 0;
+            let answer = async () => { throw new Error('the address did not answer'); };
+            const real = t.ctx.s.db;
+            let hold = null;
+            const db = {
+                many: (q, p) => real.many(q, p),
+                value: (q, p) => real.value(q, p),
+                exec: (q, p) => real.exec(q, p),
+                maybe: async (q, p) => {
+                    if (hold && /ON CONFLICT \(import_id\) DO UPDATE SET fetched_at = EXCLUDED\.fetched_at WHERE/.test(q)) await hold();
+                    return real.maybe(q, p);
+                },
+            };
+            const s = Object.assign(Object.create(t.ctx.s), { db, now: () => now });
+            const quiet = { warn() {}, info() {}, error() {} };
+            const ci = imports.createCalendarImports({ s, log: quiet, fetchImpl: async () => { tries++; return answer(); } });
+            const gus = 'sub_concurrent_gus';
+            const other = 'sub_concurrent_hal';
+            assert.ok(!(await ci.add(gus, { url: 'https://flaky.example.com/cal.ics', name: 'Flaky' })).error);
+            const win = { from: Date.parse('2026-12-01T00:00:00Z'), to: Date.parse('2026-12-08T00:00:00Z'), tz: 'UTC' };
+            const reasons = (r) => r.problems.map((x) => x.name + ': ' + x.message);
+
+            const first = await ci.events(gus, win);
+            assert.strictEqual(tries, 1, 'the first view tried it');
+            assert.deepStrictEqual(reasons(first), ['Flaky: the address did not answer'], 'and says why');
+            now += 5 * 60_000;
+            assert.deepStrictEqual(reasons(await ci.events(gus, win)), ['Flaky: the address did not answer'], 'five minutes later the saved reason');
+            assert.strictEqual(tries, 1);
+
+            now += 26 * 60_000;   // thirty-one minutes since the try: due again
+            let arrived = 0;
+            let release;
+            const both = new Promise((r) => { release = r; });
+            hold = () => { arrived++; if (arrived === 2) release(); return both; };
+            const [a, b] = await Promise.all([ci.events(gus, win), ci.events(gus, win)]);
+            hold = null;
+            assert.strictEqual(tries, 2, 'the two views read the address once');
+            assert.deepStrictEqual(reasons(a), ['Flaky: the address did not answer'], 'one view says why');
+            assert.deepStrictEqual(reasons(b), ['Flaky: the address did not answer'], 'and so does the view that lost the claim');
+
+            now += 31 * 60_000;
+            answer = async () => ({ status: 200, headers: { 'content-type': 'text/calendar' }, body: cal(...vevent('UID:9', 'SUMMARY:Flaky meeting', 'DTSTART:20261202T100000Z')) });
+            const ok = await ci.events(gus, win);
+            assert.strictEqual(tries, 3);
+            assert.deepStrictEqual(ok.problems, [], 'a read that works clears the reason');
+            assert.deepStrictEqual(ok.events.map((e) => e.title), ['Flaky meeting']);
+            assert.deepStrictEqual(await ci.events(other, win), { events: [], problems: [] }, 'another person sees none of it');
         });
     } finally {
         await done(t);

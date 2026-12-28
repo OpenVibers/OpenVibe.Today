@@ -390,14 +390,14 @@ function createPageRoutes(ctx) {
         };
         try { let t = asUtc - offset(asUtc); t = asUtc - offset(t); return new Date(t).toISOString(); } catch { return null; }
     }
-    const scheduleForm = (values = {}, problem = null) => raw(views.schedule({ values, problem }));
+    const scheduleForm = (values = {}, problem = null, picked = false) => raw(views.schedule({ values, problem, picked }));
 
     r.get('/schedule', async (req, res) => {
         if (!signedIn(req)) return page(req, res, { title: 'Schedule a stream', body: raw(views.signIn({ title: 'Schedule a stream', text: 'Scheduling belongs to your OpenVibe account, so it shows on your channel and you can change or cancel it later.', next: '/schedule' })) }, 401);
         return page(req, res, {
             title: 'Schedule a stream',
             description: 'Put a stream or an event on your OpenVibe.Today schedule.',
-            body: scheduleForm({ tz: typeof req.query.tz === 'string' ? req.query.tz : 'UTC' }),
+            body: typeof req.query.tz === 'string' && req.query.tz ? scheduleForm({ tz: req.query.tz }, null, true) : scheduleForm({ tz: 'UTC' }),
         });
     });
 
@@ -415,7 +415,7 @@ function createPageRoutes(ctx) {
         if (!out.ok) {
             return page(req, res, {
                 title: 'Schedule a stream',
-                body: scheduleForm({ ...b, tz }, out.message || 'That could not be scheduled.'),
+                body: scheduleForm({ ...b, tz }, out.message || 'That could not be scheduled.', !!b.tz),
             }, out.status || 400);
         }
         return res.redirect(303, `/e/${out.event.id}`);

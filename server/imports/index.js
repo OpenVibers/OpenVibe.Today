@@ -19,6 +19,7 @@
  */
 const { serviceAuth } = require('openvibe-contracts');
 const { newEventId } = require('../db');
+const { recordRetractions } = require('../events/store');
 const { liveStream, funPlan, funQuest, networkEvent } = require('./normalize');
 const { recordsFor, isZone } = require('./holidays');
 
@@ -159,6 +160,7 @@ function createImports({ config, s, fetchImpl = globalThis.fetch, log = console,
                         [row.id, r.owner_subject, r.kind, r.channel, r.title, r.description, r.starts_at, r.ends_at, r.tz,
                             r.status, r.url, r.source_url, r.source_kind, r.updated_at],
                     );
+                    if (event && event.status === 'cancelled' && row.status !== 'cancelled') await recordRetractions(db, [row.id], r.updated_at);
                 }
                 if (event) {
                     await db.exec(
@@ -175,12 +177,15 @@ function createImports({ config, s, fetchImpl = globalThis.fetch, log = console,
     /** Mark imported rows for this source that a successful read no longer lists. */
     async function retire(source, seen, at, status) {
         const when = new Date(at).toISOString();
-        const n = await db.exec(
-            `UPDATE today_events SET status = $1, seq = seq + 1, updated_at = $2::timestamptz
-             WHERE source = $3 AND NOT (source_id = ANY($4::text[])) AND status NOT IN ('done', 'cancelled')`,
-            [status, when, source, seen],
-        );
-        return Number(n) || 0;
+        return s.tx(async () => {
+            const ids = (await db.many(
+                `UPDATE today_events SET status = $1, seq = seq + 1, updated_at = $2::timestamptz
+                 WHERE source = $3 AND NOT (source_id = ANY($4::text[])) AND status NOT IN ('done', 'cancelled') RETURNING id`,
+                [status, when, source, seen],
+            )).map((x) => x.id);
+            if (status === 'cancelled') await recordRetractions(db, ids, when);
+            return ids.length;
+        });
     }
 
     async function runLive(at, fetch) {
