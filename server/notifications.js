@@ -42,10 +42,21 @@ function createNotifier({ config, s, fetchImpl = globalThis.fetch, log = console
             });
             if (!res.ok) throw new Error(`identity resolve-batch ${res.status}`);
             const body = await res.json().catch(() => null);
-            const results = (body && body.results) || {};
+            // Only Network's own answer says a person is absent: { results } naming every subject asked, null for one
+            // it has no user for. Anything else (an HTML or empty 200 from something in between, a subject left out,
+            // a projection without a user id) is an error and is not cached, so a withdrawal is kept and retried.
+            const results = body && typeof body.results === 'object' && body.results && !Array.isArray(body.results) ? body.results : null;
+            if (!results) throw new Error(`identity resolve-batch ${res.status}: not a Network answer`);
+            const found = new Map();
             for (const subject of batch) {
+                if (!Object.prototype.hasOwnProperty.call(results, subject)) throw new Error(`identity resolve-batch ${res.status}: ${subject} not answered`);
                 const user = results[subject];
-                const userId = user && Number.isFinite(Number(user.network_user_id)) ? Number(user.network_user_id) : null;
+                if (user === null) { found.set(subject, null); continue; }
+                const userId = user && typeof user === 'object' ? Number(user.network_user_id) : NaN;
+                if (!Number.isSafeInteger(userId) || userId <= 0) throw new Error(`identity resolve-batch ${res.status}: no user id for ${subject}`);
+                found.set(subject, userId);
+            }
+            for (const [subject, userId] of found) {
                 cache.set(subject, { at: s.now(), expires: s.now() + ttl, userId });
                 out.set(subject, userId);
             }

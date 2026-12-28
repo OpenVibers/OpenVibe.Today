@@ -148,12 +148,14 @@ async function startNetwork() {
             if (!auth.startsWith('Bearer ')) return problem(json, 401, 'token.missing', 'service token required');
             const body = JSON.parse(raw.toString('utf8') || '{}');
             st.notifications.push(body);
+            // A lost reply loses it here too, so a test of the keyed route also fails against the old plain push.
+            if (st.loseReplies > 0) { st.loseReplies--; return json(504, { error: 'gateway timeout' }); }
             return json(200, { ok: true, notification: { id: `ntf_${crypto.randomBytes(8).toString('hex')}`, ...body } });
         }
 
         // Keyed notices as Network keeps them: one row per (recipient, key); only the first creation is a new
         // notification (pushed to the browser), a later upsert updates it in place, resolve marks it resolved.
-        // loseReplies(n): the next n upserts are applied and then answered 504, as when the reply is lost.
+        // loseReplies(n): the next n upserts (or pushes) are applied and then answered 504, as when the reply is lost.
         if ((url.pathname === '/internal/notifications/upsert' || url.pathname === '/internal/notifications/resolve') && req.method === 'POST') {
             const auth = String(req.headers.authorization || '');
             if (!auth.startsWith('Bearer ')) return problem(json, 401, 'token.missing', 'service token required');

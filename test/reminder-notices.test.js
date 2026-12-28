@@ -38,6 +38,7 @@ const { extraErase } = require('../server/identity/account-data');
         assert.strictEqual(first.failed, 1, 'the lost answer counts as a failure and the claim is released');
         const retry = await t.ctx.reminders.runOnce();
         assert.strictEqual(retry.sent, 1);
+        // The stand-in loses a plain push's reply the same way, so without keyed notices this is two notifications.
         assert.strictEqual(browser('Lost reply'), 1, 'one notification, pushed once');
         assert.strictEqual(notice(bob, e.id).count, 2, 'the retry updated the same row');
         assert.strictEqual(notice(bob, e.id).type, 'TODAY_REMINDER');
@@ -233,6 +234,100 @@ const { extraErase } = require('../server/identity/account-data');
         await assert.rejects(html('/notifications/resolve').retractReminder({ subject: bob.subject, eventId: 'tev_01JZZZZZZZZZZZZZZZZZZZZZZZ' }), /not a Network answer/);
         const e = await remindedEvent('Odd answer');
         await assert.rejects(html('/notifications/upsert').sendReminder({ subject: bob.subject, event: e }), /not a Network answer/);
+    });
+
+    await check('an identity lookup that is not Network\'s answer keeps the withdrawal and never calls resolve', async () => {
+        const e = await remindedEvent('Odd lookup');
+        await t.ctx.reminders.runOnce();   // also sends the reminder the test before left due
+        assert.strictEqual(notice(bob, e.id).state, 'active');
+        await cancel(e);
+        assert.strictEqual(await pending(e.id), 1);
+        const answers = [
+            () => new Response('<html>maintenance</html>', { status: 200, headers: { 'Content-Type': 'text/html' } }),
+            () => Response.json({}),
+            () => Response.json({ results: {} }),
+            () => Response.json({ results: { [bob.subject]: { subject: { type: 'user', id: bob.subject } } } }),
+        ];
+        for (const answer of answers) {
+            let resolves = 0;
+            const odd = createNotifier({
+                config: t.config, s: t.ctx.s, log: { warn() {} },   // a new notifier: an empty identity cache
+                fetchImpl: (url, o) => {
+                    if (String(url).endsWith('/identity/resolve-batch')) return Promise.resolve(answer());
+                    if (String(url).endsWith('/notifications/resolve')) resolves++;
+                    return fetch(url, o);
+                },
+            });
+            const job = createReminders({ config: t.config, s: t.ctx.s, events: t.ctx.events, notifier: odd, log: { warn() {} } });
+            const r = await job.runOnce({ now: later(2) });
+            assert.deepStrictEqual({ retracted: r.retracted, failed: r.failed, resolves }, { retracted: 0, failed: 1, resolves: 0 });
+            assert.strictEqual(await pending(e.id), 1, 'the withdrawal is kept');
+            assert.strictEqual(notice(bob, e.id).state, 'active');
+            // Not cached as "no such person": the same notifier asks again next time.
+            await assert.rejects(odd.retractReminder({ subject: bob.subject, eventId: e.id }), /resolve-batch/);
+        }
+        assert.strictEqual((await t.ctx.reminders.runOnce({ now: later(3) })).retracted, 1);
+        assert.strictEqual(notice(bob, e.id).state, 'resolved');
+        // Network's own null still means nobody: that withdrawal is done without a call.
+        const gone = createNotifier({
+            config: t.config, s: t.ctx.s, log: { warn() {} },
+            fetchImpl: (url, o) => (String(url).endsWith('/identity/resolve-batch')
+                ? Promise.resolve(Response.json({ results: { [bob.subject]: null } })) : fetch(url, o)),
+        });
+        assert.deepStrictEqual(await gone.retractReminder({ subject: bob.subject, eventId: e.id }), { ok: true, reason: 'no_user' });
+    });
+
+    await check('an identity lookup that is not Network\'s answer releases a due reminder for the next tick', async () => {
+        const e = await remindedEvent('Odd lookup send');
+        const odd = createNotifier({
+            config: t.config, s: t.ctx.s, log: { warn() {} },
+            fetchImpl: (url, o) => (String(url).endsWith('/identity/resolve-batch')
+                ? Promise.resolve(new Response('<html></html>', { status: 200 })) : fetch(url, o)),
+        });
+        const job = createReminders({ config: t.config, s: t.ctx.s, events: t.ctx.events, notifier: odd, log: { warn() {} } });
+        assert.strictEqual((await job.runOnce()).failed, 1, 'an error, not "no such person"');
+        assert.strictEqual(await db.value('SELECT sent_at FROM today_reminders WHERE event_id = $1', [e.id]), null, 'released');
+        assert.strictEqual((await t.ctx.reminders.runOnce()).sent, 1);
+        assert.strictEqual(notice(bob, e.id).state, 'active');
+    });
+
+    const unremind = async (e) => assert.strictEqual((await t.get(`/api/v1/events/${e.id}/remind`, { as: bob, method: 'DELETE' })).status, 200);
+
+    await check('removing a reminder after it was sent withdraws its notice, also when the event is cancelled later', async () => {
+        const e = await remindedEvent('Removed after send');
+        assert.strictEqual((await t.ctx.reminders.runOnce()).sent, 1);
+        await unremind(e);
+        assert.strictEqual(await db.value('SELECT COUNT(*)::int AS n FROM today_reminders WHERE event_id = $1', [e.id]), 0);
+        assert.strictEqual(await pending(e.id), 1, 'recorded with the removal');
+        await cancel(e);
+        assert.strictEqual(await pending(e.id), 1);
+        assert.strictEqual((await t.ctx.reminders.runOnce({ now: later(2) })).retracted, 1);
+        assert.strictEqual(notice(bob, e.id).state, 'resolved');
+        assert.strictEqual(await pending(e.id), 0);
+    });
+
+    await check('a reminder removed and set again is sent and stays; removed once more it is withdrawn', async () => {
+        const e = await remindedEvent('Removed and set again');
+        assert.strictEqual((await t.ctx.reminders.runOnce()).sent, 1);
+        await unremind(e);
+        assert.strictEqual((await t.get(`/api/v1/events/${e.id}/remind`, { as: bob, json: { minutes_before: 10 } })).status, 200);
+        assert.strictEqual(await pending(e.id), 0, 'the reminder took the record back');
+        await unremind(e);
+        assert.strictEqual(await pending(e.id), 1, 'so removing it again still withdraws the first notice');
+        assert.strictEqual((await t.get(`/api/v1/events/${e.id}/remind`, { as: bob, json: { minutes_before: 10 } })).status, 200);
+        await db.exec("UPDATE today_reminders SET remind_at = now() - interval '1 minute' WHERE event_id = $1", [e.id]);
+        const r = await t.ctx.reminders.runOnce({ now: later(2) });
+        assert.deepStrictEqual({ sent: r.sent, retracted: r.retracted }, { sent: 1, retracted: 0 });
+        assert.strictEqual(notice(bob, e.id).state, 'active', 'the new notice is not withdrawn by the old removal');
+        await cancel(e);
+        assert.strictEqual((await t.ctx.reminders.runOnce({ now: later(4) })).retracted, 1);
+        assert.strictEqual(notice(bob, e.id).state, 'resolved');
+    });
+
+    await check('removing a reminder that was never sent leaves nothing to withdraw', async () => {
+        const e = await remindedEvent('Removed unsent');
+        await unremind(e);
+        assert.strictEqual(await pending(e.id), 0);
     });
 
     await t.close();

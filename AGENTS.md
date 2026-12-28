@@ -94,7 +94,9 @@ replay, reminders claimed once, the brief, the pages, imports and account export
   cancellation (owner, import or erasure) writes `today_reminder_retractions` in its transaction and the job
   resolves those notices a minute after they were sent, keeping the row when Network fails. A send that was only
   tried (answer lost) or a reminder set again still counts (`noticed_at`), a send that lands after the cancellation
-  asks again (`gen`), and only a JSON `{ ok: true }` from Network counts as done.
+  asks again (`gen`), and only a JSON `{ ok: true }` from Network counts as done. Removing a reminder whose send was tried
+  queues its withdrawal too (set again, it takes that record back), and only Network's own `{ results }` naming the
+  subject as `null` means "no such person"; any other lookup answer is an error that keeps the row.
 - **The event id is fixed at write time** and the outbox is retried with backoff; Events is
   idempotent on that id, so a retry/restart must not make a second event.
 - **The private feed is a bearer token:** rotate replaces it and the old URL is 404 at once; export
