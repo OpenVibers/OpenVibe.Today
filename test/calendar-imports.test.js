@@ -264,6 +264,59 @@ const privateLookup = (host, opts, cb) => cb(null, [{ address: '10.0.0.5', famil
                 await t4.close();
             }
         });
+
+        await check('concurrent-retry-keeps-known-problem: two views retrying a failed calendar at once both say why', async () => {
+            // Its own clock and database handle: the claim is held until both views have reached it, so both read the
+            // stale copy first and one of them loses the claim, the way two views at the same moment do.
+            let now = Date.parse('2026-12-01T09:00:00Z');
+            let tries = 0;
+            let answer = async () => { throw new Error('the address did not answer'); };
+            const real = t.ctx.s.db;
+            let hold = null;
+            const db = {
+                many: (q, p) => real.many(q, p),
+                value: (q, p) => real.value(q, p),
+                exec: (q, p) => real.exec(q, p),
+                maybe: async (q, p) => {
+                    if (hold && /ON CONFLICT \(import_id\) DO UPDATE SET fetched_at = EXCLUDED\.fetched_at WHERE/.test(q)) await hold();
+                    return real.maybe(q, p);
+                },
+            };
+            const s = Object.assign(Object.create(t.ctx.s), { db, now: () => now });
+            const quiet = { warn() {}, info() {}, error() {} };
+            const ci = imports.createCalendarImports({ s, log: quiet, fetchImpl: async () => { tries++; return answer(); } });
+            const gus = 'sub_concurrent_gus';
+            const other = 'sub_concurrent_hal';
+            assert.ok(!(await ci.add(gus, { url: 'https://flaky.example.com/cal.ics', name: 'Flaky' })).error);
+            const win = { from: Date.parse('2026-12-01T00:00:00Z'), to: Date.parse('2026-12-08T00:00:00Z'), tz: 'UTC' };
+            const reasons = (r) => r.problems.map((x) => x.name + ': ' + x.message);
+
+            const first = await ci.events(gus, win);
+            assert.strictEqual(tries, 1, 'the first view tried it');
+            assert.deepStrictEqual(reasons(first), ['Flaky: the address did not answer'], 'and says why');
+            now += 5 * 60_000;
+            assert.deepStrictEqual(reasons(await ci.events(gus, win)), ['Flaky: the address did not answer'], 'five minutes later the saved reason');
+            assert.strictEqual(tries, 1);
+
+            now += 26 * 60_000;   // thirty-one minutes since the try: due again
+            let arrived = 0;
+            let release;
+            const both = new Promise((r) => { release = r; });
+            hold = () => { arrived++; if (arrived === 2) release(); return both; };
+            const [a, b] = await Promise.all([ci.events(gus, win), ci.events(gus, win)]);
+            hold = null;
+            assert.strictEqual(tries, 2, 'the two views read the address once');
+            assert.deepStrictEqual(reasons(a), ['Flaky: the address did not answer'], 'one view says why');
+            assert.deepStrictEqual(reasons(b), ['Flaky: the address did not answer'], 'and so does the view that lost the claim');
+
+            now += 31 * 60_000;
+            answer = async () => ({ status: 200, headers: { 'content-type': 'text/calendar' }, body: cal(...vevent('UID:9', 'SUMMARY:Flaky meeting', 'DTSTART:20261202T100000Z')) });
+            const ok = await ci.events(gus, win);
+            assert.strictEqual(tries, 3);
+            assert.deepStrictEqual(ok.problems, [], 'a read that works clears the reason');
+            assert.deepStrictEqual(ok.events.map((e) => e.title), ['Flaky meeting']);
+            assert.deepStrictEqual(await ci.events(other, win), { events: [], problems: [] }, 'another person sees none of it');
+        });
     } finally {
         await done(t);
     }

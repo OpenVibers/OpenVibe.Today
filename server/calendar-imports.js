@@ -141,7 +141,14 @@ function createCalendarImports({ s, log = console, fetchImpl = null } = {}) {
                     + 'RETURNING import_id',
                     [d.row.id, stamp, cutoff],
                 );
-                if (!mine) return;
+                if (!mine) {
+                    // Another view is reading it right now. Until that read works, the reason the last one failed
+                    // still holds: say it here too, as the row has it now (the other view may already have cleared it).
+                    const current = await db.maybe('SELECT last_error FROM today_calendar_imports WHERE id = $1', [d.row.id]);
+                    const known = current ? current.last_error : d.row.last_error;
+                    if (known) problems.push({ id: d.row.id, name: d.row.name, message: known });
+                    return;
+                }
                 const res = await fetchOne(d.row.url, { timeoutMs: TIMEOUT_MS, maxBytes: MAX_BYTES });
                 await db.maybe(
                     'INSERT INTO today_calendar_import_cache (import_id, body, fetched_at) VALUES ($1, $2, $3::timestamptz) '
