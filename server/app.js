@@ -71,11 +71,11 @@ async function createApp(opts = {}) {
     const follows = createFollows({ config, fetchImpl, now: s.now, log });
     const agenda = createAgenda({ s, follows });
     const agents = createAgents({ config, follows, fetchImpl, now: s.now, log });
-    const brief = createBrief({ config, s, agenda, fetchImpl, log });
+    const brief = createBrief({ config, s, agenda, follows, fetchImpl, log });
     const notifier = createNotifier({ config, s, fetchImpl, log });
     const mine = require('./my-reminders').createMyReminders({ s });
     const calendarImports = require('./calendar-imports').createCalendarImports({ s, log, fetchImpl: opts.calendarFetch });
-    const reminders = createReminders({ config, s, events, mine, notifier, log });
+    const reminders = createReminders({ config, s, events, mine, notifier, follows, log });
     const publisher = createPublisher({ config, s, fetchImpl, log });
     const imports = createImports({ config, s, fetchImpl, log, now: s.now });
 

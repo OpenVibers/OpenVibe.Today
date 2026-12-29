@@ -41,6 +41,22 @@ function createFollows({ config, fetchImpl = globalThis.fetch, now = () => Date.
         }
     }
 
+    /**
+     * For one signed-in viewer: an async owner => true only when Network answered with their own token and the
+     * answer lists that owner. No token, Network down or any error is false. Last-good snapshots never count.
+     */
+    function viewerFollows(subject, token) {
+        return async (owner) => {
+            if (!subject || !token || !owner) return false;
+            try {
+                const r = await forSubject(subject, token);
+                return !r.unavailable && Array.isArray(r.follows) && r.follows.includes(owner);
+            } catch {
+                return false;
+            }
+        };
+    }
+
     /** The last successful follows for a subject, even after the 60 s cache: a token feed has no person token. */
     function peek(subject) {
         return [...(lastGood.get(subject) || [])];
@@ -50,7 +66,7 @@ function createFollows({ config, fetchImpl = globalThis.fetch, now = () => Date.
         if (subject) { cache.delete(subject); lastGood.delete(subject); } else { cache.clear(); lastGood.clear(); }
     }
 
-    return { forSubject, peek, clear, cache, lastGood };
+    return { forSubject, viewerFollows, peek, clear, cache, lastGood };
 }
 
 module.exports = { createFollows };

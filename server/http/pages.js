@@ -127,13 +127,15 @@ function createPublicPageViews(ctx) {
 }
 
 function createPageRoutes(ctx) {
-    const { config, s, events, feeds, agenda, brief, mine, calendarImports } = ctx;
+    const { config, s, events, feeds, follows, agenda, brief, mine, calendarImports } = ctx;
     const r = asyncRouter();
     r.use(express.urlencoded({ extended: false, limit: '64kb' }));
     const base = () => String(config.baseUrl).replace(/\/+$/, '');
     const page = (req, res, o, status = 200) => send(res, status, { viewer: req.viewer, config, path: req.originalUrl, ...o });
     const signedIn = (req) => req.viewer && req.viewer.kind === 'user' && req.viewer.subject;
     const person = (req) => ({ subject: req.viewer.subject, token: req.viewer.token, username: req.viewer.username });
+    // A followers-only event opens for a signed-in viewer Network says follows its owner (agenda and week link it).
+    const viewerFollows = (req) => (signedIn(req) ? follows.viewerFollows(req.viewer.subject, req.viewer.token) : null);
     const signInPrompt = (what, next) => html`<div class="notice">${what} <a href="/auth/login?next=${encodeURIComponent(next)}">Sign in with OpenVibe</a>.</div>`;
 
     // ── Home ─────────────────────────────────────────────────
@@ -157,7 +159,7 @@ function createPageRoutes(ctx) {
     // ── One event's calendar file ("Add to calendar") ──────
     r.get('/e/:id.ics', async (req, res) => {
         const subject = signedIn(req) ? req.viewer.subject : null;
-        const row = await events.byIdForViewer(String(req.params.id || ''), subject);
+        const row = await events.byIdForViewer(String(req.params.id || ''), subject, { follows: viewerFollows(req) });
         if (!row) return res.status(404).type('text/plain').send('Not found');
         res.set('Content-Type', 'text/calendar; charset=utf-8');
         res.set('Content-Disposition', `attachment; filename="${row.id}.ics"`);
@@ -172,7 +174,7 @@ function createPageRoutes(ctx) {
         return next();
     };
     r.post('/e/:id/remind', formGuard, async (req, res) => {
-        await events.remind({ subject: req.viewer.subject, id: String(req.params.id), minutesBefore: (req.body || {}).minutes_before, now: s.now() });
+        await events.remind({ subject: req.viewer.subject, id: String(req.params.id), minutesBefore: (req.body || {}).minutes_before, now: s.now(), follows: viewerFollows(req) });
         return res.redirect(303, `/e/${encodeURIComponent(req.params.id)}`);
     });
     r.post('/e/:id/remind/remove', formGuard, async (req, res) => {
@@ -189,11 +191,11 @@ function createPageRoutes(ctx) {
         // /e/<id>.md is the agent layer's Markdown twin (server/agent-pages.js), not an event id.
         if (String(req.params.id || '').endsWith('.md')) return next();
         const subject = signedIn(req) ? req.viewer.subject : null;
-        const row = await events.byIdForViewer(String(req.params.id || ''), subject);
+        const row = await events.byIdForViewer(String(req.params.id || ''), subject, { follows: viewerFollows(req) });
         if (!row) return notFound(req, res, 'No such event');
         const e = events.wire(row);
         const own = !!subject && row.owner_subject === subject;
-        const reminder = subject ? ((await events.listReminders(subject)).find((x) => x.event_id === e.id) || null) : null;
+        const reminder = subject ? ((await events.listReminders(subject, { follows: viewerFollows(req) })).find((x) => x.event_id === e.id) || null) : null;
         if (reminder && reminder.minutes_before == null) reminder.minutes_before = Math.round((new Date(e.starts_at).getTime() - new Date(reminder.remind_at).getTime()) / 60000);
         const end = eventEnd(e);
         const publicEvent = e.visibility === 'public' && e.status !== 'cancelled';
@@ -213,7 +215,7 @@ function createPageRoutes(ctx) {
         if (!signedIn(req)) return page(req, res, { title: 'Your agenda', body: raw(views.signIn({ title: 'Your agenda', text: 'Your events, your reminders and the channels you follow, in one place and in your own calendar app.', next: '/me' })) }, 401);
         const p = person(req);
         const a = await agenda.forSubject({ subject: p.subject, token: p.token, days: 14, now: s.now() });
-        const reminders = await events.listReminders(p.subject);
+        const reminders = await events.listReminders(p.subject, { follows: viewerFollows(req) });
         const token = await feeds.getOrCreate(p.subject);
         const own = mine ? await mine.list(p.subject) : [];
         const cals = calendarImports ? await calendarImports.list(p.subject) : [];

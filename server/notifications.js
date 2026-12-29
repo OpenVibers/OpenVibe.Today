@@ -88,13 +88,15 @@ function createNotifier({ config, s, fetchImpl = globalThis.fetch, log = console
         return json;
     }
 
-    function titleFor(event, now) {
-        if (event.status === 'live') return `${event.title} is live now`;
+    /** `unnamed`: a followers-only event the person may no longer follow, so the notice does not carry its title. */
+    function titleFor(event, now, { unnamed = false } = {}) {
+        const name = unnamed ? 'A followers-only event' : event.title;
+        if (event.status === 'live') return `${name} is live now`;
         const minutes = Math.max(0, Math.round((new Date(event.starts_at).getTime() - now) / 60_000));
-        return `${event.title} starts in ${minutes} min`;
+        return `${name} starts in ${minutes} min`;
     }
 
-    async function sendReminder({ subject, event, now = s.now() }) {
+    async function sendReminder({ subject, event, now = s.now(), unnamed = false }) {
         if (!canSend) throw new Error('TODAY_OAUTH_CLIENT_SECRET is not set: Today cannot send a notification');
         const ids = await resolveUserIds([subject]);
         const userId = ids.get(subject);
@@ -102,11 +104,11 @@ function createNotifier({ config, s, fetchImpl = globalThis.fetch, log = console
             log.warn(`[OpenVibe.Today] reminder for ${subject}: Network has no user id for that subject`);
             return { ok: false, reason: 'no_user' };
         }
-        const title = titleFor(event, now);
+        const title = titleFor(event, now, { unnamed });
         const body = {
             user_id: userId,
             type: 'TODAY_REMINDER',
-            category: event.kind === 'stream' ? 'stream' : 'system',
+            category: event.kind === 'stream' && !unnamed ? 'stream' : 'system',
             priority: 'normal',
             icon: '⏰',
             title,

@@ -162,7 +162,7 @@ function createApi(ctx) {
             }
         }
         const subject = p.kind === 'user' ? p.subject : null;
-        const row = await events.byIdForViewer(id, subject);
+        const row = await events.byIdForViewer(id, subject, { follows: subject ? follows.viewerFollows(subject, p.token) : null });
         if (!row || (row.status === 'cancelled' && row.owner_subject !== subject)) return absent();
         if (row.visibility === 'public' && row.status !== 'cancelled' && req.query.feed_status !== '1') {
             res.set('Cache-Control', 'public, max-age=60');
@@ -196,7 +196,8 @@ function createApi(ctx) {
     // ── Reminders ───────────────────────────────────────────
     r.post('/events/:id/remind', requirePerson, async (req, res) => {
         const b = req.body && typeof req.body === 'object' ? req.body : {};
-        const out = await events.remind({ subject: req.principal.subject, id: String(req.params.id || ''), minutesBefore: b.minutes_before, now: s.now() });
+        const p = req.principal;
+        const out = await events.remind({ subject: p.subject, id: String(req.params.id || ''), minutesBefore: b.minutes_before, now: s.now(), follows: follows.viewerFollows(p.subject, p.token) });
         if (!out.ok) return jsonError(res, out);
         return res.json({ event_id: out.reminder.event_id, remind_at: out.reminder.remind_at, minutes_before: out.reminder.minutes_before });
     });
@@ -207,7 +208,8 @@ function createApi(ctx) {
     });
 
     r.get('/me/reminders', requirePerson, async (req, res) => {
-        res.json({ reminders: await events.listReminders(req.principal.subject) });
+        const p = req.principal;
+        res.json({ reminders: await events.listReminders(p.subject, { follows: follows.viewerFollows(p.subject, p.token) }) });
     });
 
     // ── A person's own reminders (plan L48, R1) ────────────

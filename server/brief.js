@@ -29,7 +29,7 @@ function timeIn(tz, ms) {
     }
 }
 
-function createBrief({ config, s, agenda, fetchImpl = globalThis.fetch, log = console }) {
+function createBrief({ config, s, agenda, follows = null, fetchImpl = globalThis.fetch, log = console }) {
     const db = s.db;
     const base = String(config.baseUrl).replace(/\/+$/, '');
 
@@ -104,7 +104,20 @@ function createBrief({ config, s, agenda, fetchImpl = globalThis.fetch, log = co
              WHERE r.subject = $1 AND e.status IN ('scheduled', 'live') ORDER BY r.remind_at ASC`,
             [subject],
         );
-        const reminders = reminderRows
+        // A followers-only event of someone else (reminded as a follower) is named only when Network answers the
+        // person's own token with that follow; the daily job has no token and leaves it out.
+        const followed = token && follows && follows.viewerFollows ? follows.viewerFollows(subject, token) : null;
+        const allowed = new Map();
+        const visible = [];
+        for (const r of reminderRows) {
+            if (r.visibility !== 'public' && r.owner_subject !== subject) {
+                if (r.visibility !== 'followers' || !followed) continue;
+                if (!allowed.has(r.owner_subject)) allowed.set(r.owner_subject, await followed(r.owner_subject).catch(() => false) === true);
+                if (!allowed.get(r.owner_subject)) continue;
+            }
+            visible.push(r);
+        }
+        const reminders = visible
             .filter((r) => dayIn(tz, new Date(r.remind_at).getTime()) === day)
             .map((r) => ({ text: `${r.title} — reminder at ${timeIn(tz, new Date(r.remind_at).getTime())}`, url: `${base}/e/${r.id}`, action: 'remind' }));
         if (reminders.length) sections.push({ id: 'your-reminders', title: 'Your reminders', items: reminders });
