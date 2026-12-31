@@ -9,6 +9,9 @@
  *   network.account.export_requested / network.account.deleted
  *                         handed to openvibe-sdk/account-data (server/identity/account-data.js), which keeps
  *                         its own idempotency and sends the export part / deletion confirmation to Network
+ *   network.follow.created / network.follow.deleted
+ *                         the latest follow state of a person and a channel owner (server/identity/follow-states.js),
+ *                         which the reminder job reads; subscribed only with TODAY_FOLLOW_EVENTS=1
  *
  * Every other inbound event id is recorded in today_processed in the same transaction as its effect, so a replay
  * changes nothing. A delivery is verified with the v2 signature (replay window, raw body) exactly as Help's
@@ -17,15 +20,22 @@
 const express = require('express');
 const { http, serviceAuth } = require('openvibe-contracts');
 const { parseDelivery } = require('openvibe-sdk/events');
+const followStates = require('../identity/follow-states');
 
 const LIVE_TOPICS = Object.freeze(['live.stream.started', 'live.stream.ended']);
 const TOPICS = Object.freeze([...LIVE_TOPICS, ...require('openvibe-sdk/account-data').TOPICS]);
 const EVENT_ID_RE = /^evt_[0-9A-HJKMNP-TV-Z]{26}$/;
 
+/** The topics to subscribe to: the follow topics join only when config.follows.events is on (off by default). */
+function topicsFor(config, accountTopics = require('openvibe-sdk/account-data').TOPICS) {
+    const follow = config && config.follows && config.follows.events ? followStates.FOLLOW_TOPICS : [];
+    return [...LIVE_TOPICS, ...accountTopics, ...follow];
+}
+
 function createEventsConsumer({ config, s, accountData, accountSend = null, now = s.now, log = console }) {
     const db = s.db;
     const secrets = (config.events.secrets || []).filter((x) => typeof x === 'string' && x.length >= 32);
-    const topics = [...LIVE_TOPICS, ...accountData.TOPICS];
+    const topics = topicsFor(config, accountData.TOPICS);
     const stats = { received: 0, applied: 0, duplicates: 0, ignored: 0, refused: 0, failed: 0, last_at: null };
     const router = express.Router();
 
@@ -131,6 +141,25 @@ function createEventsConsumer({ config, s, accountData, accountSend = null, now 
             return res.json({ event_id: event.event_id, outcome });
         }
 
+        if (followStates.FOLLOW_TOPICS.includes(event.event_type)) {
+            let outcome;
+            try {
+                outcome = await s.tx(async () => {
+                    if (!await record(event.event_id, new Date(now()).toISOString())) return null;
+                    const f = followStates.parse(event);
+                    if (!f) return 'ignored:identity';
+                    return await followStates.record(db, f) ? (f.active ? 'followed' : 'unfollowed') : 'ignored:obsolete';
+                });
+            } catch (err) {
+                stats.failed++;
+                log.error(`[OpenVibe.Today] event ${event.event_id} (${event.event_type}) failed:`, err.message);
+                return problem(503, 'today.event_failed', 'processing failed; it will be retried');
+            }
+            if (outcome === null) { stats.duplicates++; return res.json({ event_id: event.event_id, duplicate: true, outcome: null }); }
+            if (outcome.startsWith('ignored:')) stats.ignored++; else stats.applied++;
+            return res.json({ event_id: event.event_id, duplicate: false, outcome });
+        }
+
         if (!LIVE_TOPICS.includes(event.event_type)) {
             const inserted = await record(event.event_id, new Date(now()).toISOString());
             stats.ignored++;
@@ -151,7 +180,7 @@ function createEventsConsumer({ config, s, accountData, accountSend = null, now 
         return res.json({ event_id: event.event_id, duplicate: false, outcome: result.outcome, ...(result.event_id ? { affected: result.event_id } : {}) });
     });
 
-    /** The subscriptions this service needs: the two live topics plus the two account topics. */
+    /** The subscriptions this service needs: the two live topics, the two account topics, and the follow topics when on. */
     function startSubscriptions({ port = config.port, secret = secrets[0] || '', eventsUrl = config.events.url, fetchImpl = globalThis.fetch } = {}) {
         if (!eventsUrl || !secret || !config.oauth.clientSecret || process.env.TODAY_EVENTS_SUBSCRIBE === '0') return null;
         const base = String(eventsUrl).replace(/\/+$/, '');
@@ -207,7 +236,7 @@ function createEventsConsumer({ config, s, accountData, accountSend = null, now 
 /** The boot-time half on its own (Help's shape): create the missing subscriptions for `topics`. */
 function startSubscriptions({
     config, port = config.port, secret = '', eventsUrl = config.events.url, fetchImpl = globalThis.fetch,
-    topics = [...LIVE_TOPICS, ...require('openvibe-sdk/account-data').TOPICS], log = console,
+    topics = topicsFor(config), log = console,
 } = {}) {
     if (!eventsUrl || !secret || !config.oauth.clientSecret || process.env.TODAY_EVENTS_SUBSCRIBE === '0') return null;
     const base = String(eventsUrl).replace(/\/+$/, '');
@@ -258,4 +287,4 @@ function startSubscriptions({
     return { topics, endpoint, stop() { stopped = true; if (timer) clearTimeout(timer); timer = null; } };
 }
 
-module.exports = { createEventsConsumer, startSubscriptions, LIVE_TOPICS, TOPICS, EVENT_ID_RE };
+module.exports = { createEventsConsumer, startSubscriptions, topicsFor, LIVE_TOPICS, TOPICS, EVENT_ID_RE };
