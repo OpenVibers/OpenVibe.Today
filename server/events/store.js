@@ -434,6 +434,16 @@ function createEventsStore({ s, log = console }) {
         );
     }
 
+    /** Withdraw a notice that was tried (the person unfollowed while it was on its way): the job resolves it later. */
+    async function withdrawNotice(subject, eventId, noticedAt) {
+        await db.exec(
+            `INSERT INTO today_reminder_retractions (subject, event_id, noticed_at)
+             VALUES ($1, $2, $3::timestamptz)
+             ON CONFLICT (subject, event_id) DO UPDATE SET gen = today_reminder_retractions.gen + 1`,
+            [subject, eventId, new Date(noticedAt).toISOString()],
+        );
+    }
+
     /** Notices to withdraw, claimed at least `settleMs` ago so a send still in flight has landed first. */
     async function dueRetractions(now = s.now(), { limit = 100, settleMs = 60_000 } = {}) {
         return await db.many(
@@ -452,8 +462,8 @@ function createEventsStore({ s, log = console }) {
     return {
         wire, payloadOf, byId, byIdForViewer, forFeedReconciliation, listPublic, listChannel,
         countScheduledFuture, create, patch, cancel,
-        remind, unremind, listReminders, dueReminders, claimReminder, releaseReminder, settleReminder, dueRetractions, retracted,
-        MAX_FUTURE,
+        remind, unremind, listReminders, dueReminders, claimReminder, releaseReminder, settleReminder, withdrawNotice, dueRetractions,
+        retracted, MAX_FUTURE,
     };
 }
 

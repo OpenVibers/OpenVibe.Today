@@ -105,7 +105,9 @@ function load(env = process.env) {
         },
 
         // The follows and notification calls this service makes on a person's behalf.
-        follows: { cacheMs: Math.max(0, int(env.TODAY_FOLLOWS_CACHE_MS, 60_000)) },
+        // events: TODAY_FOLLOW_EVENTS=1 subscribes to network.follow.created/.deleted, so the reminder job learns of an
+        // unfollow (server/identity/follow-states.js). Off by default.
+        follows: { cacheMs: Math.max(0, int(env.TODAY_FOLLOWS_CACHE_MS, 60_000)), events: env.TODAY_FOLLOW_EVENTS === '1' },
         notifications: { resolveCacheMs: Math.max(0, int(env.TODAY_RESOLVE_CACHE_MS, 5 * 60_000)) },
     };
 }

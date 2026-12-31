@@ -105,7 +105,9 @@ replay, reminders claimed once, the brief, the pages, imports and account export
   is the honest answer when Network is down. One opens (`/e/:id`, `.ics`, `GET /api/v1/events/:id`, remind) for its
   owner and for a viewer whose own-token follows read lists the owner (`follows.viewerFollows`); Network down is 404.
   A reminder set as a follower is listed (API, `/me`, brief) only while that read lists the owner; the reminder job,
-  holding no token of theirs, sends it without the event's title, and nothing once their last read lacks the owner.
+  holding no token of theirs, sends it without the event's title, and nothing once their last read lacks the owner or
+  Network's last `network.follow.*` for the pair (`today_follow_states`, highest revision wins; subscribed only with
+  `TODAY_FOLLOW_EVENTS=1`) was an unfollow. It reads that again after the send and withdraws a notice it overtook.
 - **Feed withdrawals are named for 30 days** from the first body that names them (`withdrawn_at`); serving the event
   publicly again (feed, legacy list, reconciliation) clears it. Receipts are kept for reconciliation.
 - **Imports never invent a date:** a parsed calendar entry keeps its source and time; a holiday is

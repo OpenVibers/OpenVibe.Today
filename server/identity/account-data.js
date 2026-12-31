@@ -31,6 +31,10 @@ const TABLES = [
     // The address of a calendar a person imported is theirs alone: it can carry a secret, so it is erased with the
     // account and never exported.
     { table: 'today_calendar_imports', subject: 'subject', value: (usr) => usr, file: null, erase: 'delete' },
+    // Network's last follow or unfollow of a channel, kept for the reminder job: exported as the follower's, erased
+    // with either side of the pair.
+    { table: 'today_follow_states', subject: 'follower', value: (usr) => usr, file: 'follow-states.json', erase: 'delete' },
+    { table: 'today_follow_states', subject: 'target_id', value: (usr) => usr, file: null, erase: 'delete' },
 ];
 
 async function extraErase(t) {
